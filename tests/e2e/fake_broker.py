@@ -84,7 +84,10 @@ class FakeBroker:
         return out
 
     def latest_prices(self, symbols):
-        return {}
+        return {s: 300.0 for s in symbols}
+
+    def find_order(self, client_order_id):
+        return None
 
     # writes
     def buy(self, symbol, qty, take_profit, stop_loss, client_order_id=None):
@@ -97,10 +100,11 @@ class FakeBroker:
         return {"id": f"x-{symbol}", "symbol": symbol}
 
     def close_all(self):
-        n = len(self._positions)
         self.calls.append(("close_all",))
+        closed = sorted(p["symbol"] for p in self._positions)
         self._positions = []
-        return n
+        self._orders = [o for o in self._orders if o["status"] not in ("new", "held")]
+        return {"submitted": closed, "failed": {}, "unprotected": []}
 
     def cancel_order(self, order_id):
         self.calls.append(("cancel", order_id))

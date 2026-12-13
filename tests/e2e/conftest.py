@@ -73,4 +73,6 @@ def logged_in(page):
     page.get_by_label("Password").fill("demo")
     page.get_by_role("button", name="Unlock").click()
     page.locator("#equity").filter(has_text="$").wait_for()
-    return page
+    yield page
+    # the page keeps polling: drop mocked requests that are still in flight
+    page.unroute_all(behavior="ignoreErrors")

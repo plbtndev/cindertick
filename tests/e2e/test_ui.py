@@ -117,8 +117,98 @@ def test_activity_filters(logged_in: Page):
     tab(page, "Activity")
     expect(page.locator("#events .row").first).to_be_visible()
     page.locator("#activity-filters").get_by_role("button", name="Trades").click()
-    kinds = page.locator("#events .ev-kind").all_inner_texts()
-    assert kinds and all(k.lower() == "trade" for k in kinds)
+    # wait for the filtered list to replace the old one
+    expect(page.locator("#events .row:not(.k-trade)")).to_have_count(0)
+    expect(page.locator("#events .row.k-trade").first).to_be_visible()
+
+
+def patch_json(page: Page, path: str, change):
+    """Let the real response through, altered by `change`."""
+
+    def handle(route):
+        response = route.fetch()
+        body = response.json()
+        change(body)
+        route.fulfill(response=response, json=body)
+
+    page.route(f"**/api{path}", handle)
+
+
+def test_escape_never_confirms(logged_in: Page):
+    page = logged_in
+    sheet = page.locator("#confirm")
+    page.locator(".switch").click()  # confirm once, so the dialog remembers "ok"
+    sheet.get_by_role("button", name="Start").click()
+    expect(page.locator("#bot-toggle")).to_be_checked()
+    page.locator(".switch").click()
+    expect(page.locator(".toast", has_text="paused")).to_be_visible()
+
+    sent = []
+    page.on("request", lambda r: sent.append(r.url) if r.method == "POST" else None)
+    page.locator(".switch").click()
+    expect(sheet).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(sheet).to_be_hidden()
+    expect(page.locator("#bot-toggle")).not_to_be_checked()
+    page.wait_for_timeout(300)
+    assert sent == []
+
+
+def test_unknown_mode_is_not_called_paper(logged_in: Page):
+    page = logged_in
+    page.route("**/api/status", lambda r: r.fulfill(status=500, json={"detail": "status is down"}))
+    page.locator(".switch").click()
+    expect(page.locator(".toast.err")).to_contain_text("status is down")
+    expect(page.locator("#confirm")).to_be_hidden()
+    expect(page.locator("#bot-toggle")).not_to_be_checked()
+
+
+def test_run_now_trades_only_after_confirmation(logged_in: Page):
+    page = logged_in
+    bodies = []
+
+    def run(route):
+        bodies.append(route.request.post_data_json)
+        route.fulfill(json={"dry_run": True, "orders": [], "exits": [], "notes": []})
+
+    page.route("**/api/bot/run", run)
+    button = page.locator("#run-now")
+    button.click()  # paused: a scan, no question asked
+    expect(page.locator(".toast").first).to_contain_text("dry run")
+    assert bodies == [{"dry_run": True}]
+
+    patch_json(page, "/status", lambda s: s.update(enabled=True, mode="live"))
+    button.click()
+    sheet = page.locator("#confirm")
+    expect(sheet).to_contain_text("REAL orders")
+    sheet.get_by_role("button", name="Cancel").click()
+    expect(button).to_be_enabled()
+    assert len(bodies) == 1
+    button.click()
+    sheet.get_by_role("button", name="Run now").click()
+    expect(button).to_be_enabled()
+    assert bodies[1:] == [{"dry_run": False}]
+
+
+def test_close_all_works_without_positions_and_names_failures(logged_in: Page):
+    page = logged_in
+    page.route("**/api/positions", lambda r: r.fulfill(json=[]))
+    page.route(
+        "**/api/positions/close-all",
+        lambda r: r.fulfill(json={"submitted": [], "failed": {"CCC": "A buy order is still open"}, "unprotected": []}),
+    )
+    tab(page, "Positions")
+    page.get_by_role("button", name="Close all & stop bot").click()
+    page.locator("#confirm").get_by_role("button", name="Close all").click()
+    expect(page.locator(".toast.err")).to_contain_text("NOT closed: CCC")
+
+
+def test_unprotected_position_warning(logged_in: Page):
+    page = logged_in
+    expect(page.locator("#unprotected-banner")).to_be_hidden()
+    patch_json(page, "/status", lambda s: s["engine"].update(unprotected={"AAA": "<b>AAA</b> has no stop."}))
+    tab(page, "Positions")
+    expect(page.locator("#unprotected-banner")).to_have_text("UNPROTECTED: <b>AAA</b> has no stop.")
 
 
 def test_settings_save_and_persist(logged_in: Page):

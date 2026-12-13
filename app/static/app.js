@@ -69,6 +69,7 @@ function confirmSheet(title, body, okLabel = "Confirm") {
   $("#confirm-title").textContent = title;
   $("#confirm-body").textContent = body;
   $("#confirm-ok").textContent = okLabel;
+  d.returnValue = "cancel"; // it keeps its last value, and Escape doesn't set one
   d.showModal();
   return new Promise((res) => d.addEventListener("close", () => res(d.returnValue === "ok"), { once: true }));
 }
@@ -183,10 +184,16 @@ async function loadStatus() {
   banner.textContent = s.broker_error ? `Not connected to Alpaca: ${s.broker_error}` : "";
 
   const e = s.engine;
+  const bare = Object.values(e.unprotected || {});
+  const warn = $("#unprotected-banner");
+  warn.hidden = !bare.length;
+  warn.textContent = bare.length ? `UNPROTECTED: ${bare.join(" ")}` : "";
+
   const card = $("#bot-card");
   card.classList.toggle("is-on", s.enabled);
   card.classList.toggle("is-halted", !!e.halted);
   $("#bot-toggle").checked = s.enabled;
+  $("#bot-toggle").disabled = false; // off until we know whether this is live or paper
   let label = s.enabled ? "Running" : "Paused";
   if (s.enabled && e.halted) label = "Halted · loss limit";
   else if (s.enabled && s.clock && !s.clock.is_open) label = "Waiting for open";
@@ -197,44 +204,60 @@ async function loadStatus() {
   $("#bot-next").textContent = s.enabled ? until(e.next_run) : "—";
   $("#bot-summary").textContent = e.last_summary || "";
   $("#bot-error").textContent = e.last_error || "";
-  $("#run-now").textContent = s.enabled ? "Run cycle now" : "Scan signals (dry run)";
+  if (!state.running) {
+    $("#run-now").textContent = s.enabled ? "Run cycle now" : "Scan signals (dry run)";
+    $("#run-now").disabled = false;
+  }
+  return s;
+}
+
+const ACCOUNT_WARNING = {
+  live: "place REAL orders with real money on your live account",
+  paper: "place orders on your paper account",
+};
+// Ask the server again right before a confirmation: it may have been restarted in
+// another mode, or switched on or off from another device, since the last poll.
+async function freshStatus() {
+  const s = await loadStatus();
+  if (!ACCOUNT_WARNING[s.mode]) throw new Error("Can't tell whether this is a live or paper account");
+  return s;
 }
 
 $("#bot-toggle").addEventListener("change", async (e) => {
   const on = e.target.checked;
-  if (on) {
-    const live = state.status?.mode === "live";
-    const ok = await confirmSheet(
-      "Start auto-trading?",
-      live
-        ? "The bot will place REAL orders with real money on your live account."
-        : "The bot will place orders on your paper account during market hours.",
-      "Start"
-    );
-    if (!ok) { e.target.checked = false; return; }
-  }
   try {
+    if (on) {
+      const s = await freshStatus();
+      if (!(await confirmSheet("Start auto-trading?", `The bot will ${ACCOUNT_WARNING[s.mode]} during market hours.`, "Start"))) {
+        e.target.checked = false;
+        return;
+      }
+    }
     await api("/bot/enable", { method: "POST", body: { enabled: on } });
     toast(on ? "Auto-trading on" : "Auto-trading paused");
   } catch (err) {
     e.target.checked = !on;
     toast(err.message, true);
   }
-  loadStatus();
+  loadStatus().catch(() => {});
 });
 
 $("#run-now").addEventListener("click", async (e) => {
   const btn = e.currentTarget;
+  state.running = true;
   btn.disabled = true;
-  btn.textContent = "Scanning…";
   try {
-    const r = await api("/bot/run", { method: "POST" });
+    const s = await freshStatus();
+    if (s.enabled && !(await confirmSheet("Run a cycle now?", `If there are signals, the bot will ${ACCOUNT_WARNING[s.mode]} right away.`, "Run now"))) return;
+    btn.textContent = "Scanning…";
+    const r = await api("/bot/run", { method: "POST", body: { dry_run: !s.enabled } });
     if (r.error) toast(r.error, true);
     else if (r.skipped) toast(r.skipped);
     else toast(`Done · ${r.orders.length} buy${r.orders.length === 1 ? "" : "s"}, ${r.exits.length} exit${r.exits.length === 1 ? "" : "s"}${r.dry_run ? " (dry run)" : ""}`);
   } catch (err) {
     toast(err.message, true);
   } finally {
+    state.running = false;
     btn.disabled = false;
     refresh(true);
   }
@@ -247,7 +270,7 @@ async function loadAccount() {
   $("#equity").innerHTML = `${esc(whole)}<span class="cents">.${esc(cents || "00")}</span>`;
   const chg = a.equity - a.last_equity;
   const chgPct = a.last_equity ? (chg / a.last_equity) * 100 : 0;
-  $("#day-change").innerHTML = `<span class="${tone(chg)}">${signed(chg)} (${pct(chgPct)})</span><span class="when">today</span>`;
+  $("#day-change").innerHTML = `<span class="${tone(chg)}">${esc(signed(chg))} (${esc(pct(chgPct))})</span><span class="when">today</span>`;
   $("#st-cash").textContent = usd(a.cash);
   $("#st-bp").textContent = usd(a.buying_power);
   $("#st-dt").textContent = `${a.daytrade_count ?? 0}${a.pattern_day_trader ? " · PDT" : ""}`;
@@ -308,11 +331,11 @@ function drawChart(h) {
     const label = ["1D", "1W"].includes(state.period)
       ? when.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
       : when.toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" });
-    $("#chart-readout").innerHTML = `${esc(label)} · <span style="color:var(--paper)">${usd(p.equity)}</span> <span class="${tone(diff)}">${signed(diff)}</span>`;
+    $("#chart-readout").innerHTML = `${esc(label)} · <span style="color:var(--paper)">${esc(usd(p.equity))}</span> <span class="${tone(diff)}">${esc(signed(diff))}</span>`;
   };
   const periodChange = last - base;
   const resetReadout = () => {
-    $("#chart-readout").innerHTML = `Period <span class="${tone(periodChange)}">${signed(periodChange)} (${pct((periodChange / base) * 100)})</span>`;
+    $("#chart-readout").innerHTML = `Period <span class="${tone(periodChange)}">${esc(signed(periodChange))} (${esc(pct((periodChange / base) * 100))})</span>`;
     $("#chart-cursor").setAttribute("visibility", "hidden");
   };
   resetReadout();
@@ -356,7 +379,7 @@ async function loadSignals() {
         .join(" · ");
       return `<li class="row">
         <div class="row-sym">${s.held ? '<span class="held-dot" title="Holding"></span>' : ""}${esc(s.symbol)}</div>
-        <div class="row-right">${s.price != null ? usd(s.price) : "—"} <span class="pill pill-${esc(s.action)}">${esc(s.action)}</span></div>
+        <div class="row-right">${esc(usd(s.price))} <span class="pill pill-${esc(s.action)}">${esc(s.action)}</span></div>
         <div class="row-sub"><span>${esc(s.reason)}${ind ? ` <span class="mono">· ${ind}</span>` : ""}</span>${s.note ? `<span class="note">${esc(s.note)}</span>` : ""}</div>
       </li>`;
     })
@@ -369,16 +392,15 @@ async function loadPositions() {
   const ul = $("#positions");
   ul.dataset.empty = "No open positions.";
   const total = list.reduce((s, p) => s + (p.unrealized_pl || 0), 0);
-  $("#pos-total").innerHTML = list.length ? `<span class="${tone(total)}">${signed(total)}</span>` : "";
-  $("#close-all").hidden = !list.length;
+  $("#pos-total").innerHTML = list.length ? `<span class="${tone(total)}">${esc(signed(total))}</span>` : "";
   ul.innerHTML = list
     .map(
       (p) => `<li class="row">
-        <div class="row-sym">${esc(p.symbol)} <span class="muted small">${qty(p.qty)} sh</span></div>
-        <div class="row-right">${usd(p.market_value)}</div>
+        <div class="row-sym">${esc(p.symbol)} <span class="muted small">${esc(qty(p.qty))} sh</span></div>
+        <div class="row-right">${esc(usd(p.market_value))}</div>
         <div class="row-sub">
-          <span>avg ${usd(p.avg_entry_price)} → ${usd(p.current_price)}</span>
-          <span class="mono ${tone(p.unrealized_pl)}">${signed(p.unrealized_pl)} (${pct((p.unrealized_plpc || 0) * 100)})</span>
+          <span>avg ${esc(usd(p.avg_entry_price))} → ${esc(usd(p.current_price))}</span>
+          <span class="mono ${tone(p.unrealized_pl)}">${esc(signed(p.unrealized_pl))} (${esc(pct((p.unrealized_plpc || 0) * 100))})</span>
         </div>
         <div class="row-actions"><button class="btn btn-danger btn-sm" data-close="${esc(p.symbol)}">Close ${esc(p.symbol)}</button></div>
       </li>`
@@ -403,7 +425,9 @@ $("#close-all").addEventListener("click", async () => {
   if (!(await confirmSheet("Close everything?", "Cancels all open orders, sells every position at market and pauses auto-trading.", "Close all"))) return;
   try {
     const r = await api("/positions/close-all", { method: "POST" });
-    toast(`Liquidating ${r.closed} positions`);
+    const failed = Object.keys(r.failed);
+    if (failed.length) toast(`NOT closed: ${failed.join(", ")}. See Activity and check Alpaca.`, true);
+    else toast(r.submitted.length ? `Closing ${r.submitted.join(", ")}` : "Nothing to close. Orders cancelled, bot paused.");
   } catch (err) {
     toast(err.message, true);
   }
@@ -423,9 +447,9 @@ async function loadOrders() {
       const statusPill = o.status === "filled" ? "pill-buy" : OPEN.has(o.status) ? "pill-amber" : "pill-hold";
       return `<li class="row">
         <div class="row-sym"><span class="pill ${o.side === "buy" ? "pill-buy" : "pill-sell"}">${esc(o.side)}</span>${esc(o.symbol)}</div>
-        <div class="row-right">${qty(o.filled_qty || o.qty)}${px ? ` @ ${usd(px)}` : ""}</div>
+        <div class="row-right">${esc(qty(o.filled_qty || o.qty))}${px ? ` @ ${esc(usd(px))}` : ""}</div>
         <div class="row-sub">
-          <span>${esc(typ)}${o.order_class && o.order_class !== "simple" ? " · " + esc(o.order_class) : ""} · ${o.submitted_at ? clockTime(o.submitted_at) : ""}</span>
+          <span>${esc(typ)}${o.order_class && o.order_class !== "simple" ? " · " + esc(o.order_class) : ""} · ${o.submitted_at ? esc(clockTime(o.submitted_at)) : ""}</span>
           <span class="pill ${statusPill}">${esc((o.status || "").replace(/_/g, " "))}</span>
         </div>
         ${OPEN.has(o.status) ? `<div class="row-actions"><button class="btn btn-ghost btn-sm" data-cancel="${esc(o.id)}">Cancel</button></div>` : ""}
@@ -511,7 +535,7 @@ function renderParams() {
     .map(
       ([k, p]) => `<label class="field">
         <span>${esc(p.label)}</span>
-        <input type="number" data-param="${esc(k)}" min="${p.min}" max="${p.max}" step="${p.step}" value="${esc(saved[k] ?? p.default)}" inputmode="decimal"${p.help ? ` title="${esc(p.help)}"` : ""}>
+        <input type="number" data-param="${esc(k)}" min="${esc(p.min)}" max="${esc(p.max)}" step="${esc(p.step)}" value="${esc(saved[k] ?? p.default)}" inputmode="decimal"${p.help ? ` title="${esc(p.help)}"` : ""}>
       </label>`
     )
     .join("");

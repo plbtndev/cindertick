@@ -43,6 +43,7 @@
     </header>
 
     <div id="broker-banner" class="banner banner-error" hidden></div>
+    <div id="unprotected-banner" class="banner banner-error" role="alert" hidden></div>
 
     <main id="views">
       <!-- ------------------------------------------------ DASHBOARD -->
@@ -79,7 +80,7 @@
               <div id="bot-state" class="bot-state">—</div>
             </div>
             <label class="switch" title="Auto-trading on/off">
-              <input id="bot-toggle" type="checkbox" aria-label="Auto-trading">
+              <input id="bot-toggle" type="checkbox" aria-label="Auto-trading" disabled>
               <span class="switch-track"><span class="switch-thumb"></span></span>
             </label>
           </div>
@@ -90,7 +91,7 @@
           </dl>
           <p id="bot-summary" class="bot-summary"></p>
           <p id="bot-error" class="form-error"></p>
-          <button id="run-now" class="btn btn-ghost btn-block" type="button">Run cycle now</button>
+          <button id="run-now" class="btn btn-ghost btn-block" type="button" disabled>Scan signals</button>
         </div>
 
         <div class="section-head reveal">
@@ -108,7 +109,7 @@
         </div>
         <ul id="positions" class="rows"></ul>
         <button id="close-all" class="btn btn-danger btn-block" type="button">Close all &amp; stop bot</button>
-        <p class="muted small center">Cancels every open order, liquidates all positions and pauses auto-trading.</p>
+        <p class="muted small center">Pauses auto-trading, cancels every open order and sells all positions at market.</p>
       </section>
 
       <!-- --------------------------------------------------- ORDERS -->
@@ -177,7 +178,7 @@
             <label class="field"><span>Max daily loss %</span><input id="f-dl" type="number" min="0" max="100" step="0.5" inputmode="decimal"></label>
             <label class="field"><span>Re-entry cooldown (min)</span><input id="f-cd" type="number" min="0" max="10080" step="5" inputmode="numeric"></label>
           </div>
-          <p class="muted small">Stop-loss and take-profit are placed on Alpaca as a bracket order, so they still protect you if this server goes down. Set either one to 0 to turn it off.</p>
+          <p class="muted small">Stop-loss and take-profit are held by Alpaca, so they still work if this server goes down. Set either one to 0 to turn it off. With stop-loss at 0, nothing limits the loss on a position while the server is down.</p>
 
           <button class="btn btn-primary btn-block" type="submit">Save settings</button>
           <p id="settings-error" class="form-error" role="alert"></p>

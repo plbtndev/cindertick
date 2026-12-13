@@ -32,6 +32,7 @@ def position(symbol="AAA", qty="10"):
     return NS(**dict.fromkeys(fields), symbol=symbol, side="long", qty=qty)
 
 
+CLEAN = {"failed": {}, "unprotected": [], "unconfirmed": None}
 BRACKET = [order(id="tp", type="limit", limit_price="12", qty="10",
                  legs=[order(id="sl", type="stop", stop_price="9", qty="10", status="held")])]
 
@@ -69,11 +70,22 @@ class FakeClient:
         self.cancelled_all += 1
         self.open = []
 
+    def liquidate(self, symbol, oid="mkt"):
+        """What an accepted close looks like while the market is closed."""
+        qty = next(p.qty for p in self.held if p.symbol == symbol)
+        self.open.append(order(id=oid, symbol=symbol, type="market", qty=qty))
+        return self.open[-1]
+
     def close_position(self, symbol):
+        if not self.close_results:
+            return self.liquidate(symbol)
         return self._give(self.close_results.pop(0) if len(self.close_results) > 1 else self.close_results[0])
 
     def close_all_positions(self, cancel_orders):
-        return self._give(self.bulk)
+        for r in self._give(self.bulk):
+            if r.status == 200:
+                self.liquidate(r.symbol, f"bulk-{r.symbol}")
+        return self.bulk
 
     def submit_order(self, order_data):
         self.submitted.append(order_data)
@@ -190,7 +202,7 @@ def test_failed_exit_restores_a_single_leg(b, leg, kind):
 
 def test_failed_exit_says_when_the_position_is_unprotected(b):
     b.trading.close_results = [api_error(403)]
-    b.trading.submit_results = [api_error(500)] * 3
+    b.trading.submit_results = [api_error(500)] * 10
     with pytest.raises(ExitFailed) as e:
         b.exit_position("AAA")
     assert e.value.unprotected is True and "could not restore" in str(e.value)
@@ -226,7 +238,7 @@ def test_close_all_reports_each_symbol(b):
     b.trading.held = [position("AAA"), position("BBB")]
     b.trading.bulk = [bulk("AAA", 500), bulk("BBB", 200)]
     b.trading.close_results = [api_error(403)]
-    b.trading.submit_results = [api_error(500)] * 3
+    b.trading.submit_results = [api_error(500)] * 10
     out = b.close_all()
     assert out["submitted"] == ["BBB"]
     assert list(out["failed"]) == ["AAA"] and out["unprotected"] == ["AAA"]
@@ -234,14 +246,13 @@ def test_close_all_reports_each_symbol(b):
 
 def test_close_all_retries_a_failed_symbol(b):
     b.trading.bulk = [bulk("AAA", 500)]
-    b.trading.close_results = [order(id="mkt")]
-    assert b.close_all() == {"submitted": ["AAA"], "failed": {}, "unprotected": []}
+    assert b.close_all() == {"submitted": ["AAA"], **CLEAN}
 
 
 def test_close_all_cancels_pending_buys_without_positions(b):
     b.trading.held = []
     b.trading.open = [order(id="b1", side="buy")]
-    assert b.close_all() == {"submitted": [], "failed": {}, "unprotected": []}
+    assert b.close_all() == {"submitted": [], **CLEAN}
     assert b.trading.cancelled_all == 1
 
 
@@ -250,3 +261,116 @@ def test_close_all_reports_a_buy_it_could_not_cancel(b):
     b.trading.open = [order(id="b1", side="buy", symbol="CCC")]
     b.trading.cancel_orders = lambda: (_ for _ in ()).throw(requests.ReadTimeout())
     assert "CCC" in b.close_all()["failed"]
+
+
+def test_close_all_catches_a_buy_that_fills_while_being_cancelled(b):
+    t = b.trading
+    t.held, t.cancel_orders = [], lambda: None
+    t.open = [order(id="b1", side="buy", symbol="CCC", type="market", status="pending_cancel")]
+    reads = []
+    get_orders = t.get_orders
+
+    def fills_on_the_third_read(filter):
+        reads.append(1)
+        if len(reads) == 3:
+            t.open, t.held = [], [position("CCC")]
+        return get_orders(filter)
+
+    t.get_orders = fills_on_the_third_read
+    assert b.close_all() == {"submitted": ["CCC"], **CLEAN}
+
+
+def test_close_all_keeps_what_it_knows_when_the_last_check_fails(b):
+    b.trading.bulk = [bulk("AAA", 500)]
+    b.trading.close_results = [api_error(403)]
+    submit = b.trading.submit_order
+
+    def last_submit(order_data):
+        if len(b.trading.submitted) == 9:  # the final try; everything after it times out
+            b.trading.get_orders = lambda filter: (_ for _ in ()).throw(requests.ReadTimeout("down"))
+        return submit(order_data)
+
+    b.trading.submit_order = last_submit
+    b.trading.submit_results = [api_error(500)] * 10
+    out = b.close_all()
+    assert out["unprotected"] == ["AAA"] and "AAA" in out["failed"] and out["unconfirmed"] == "down"
+
+
+def test_close_all_reports_another_order_left_open(b):
+    b.trading.held = []
+    b.trading.open = [order(id="s1", symbol="DDD", type="limit", limit_price="5", qty="1")]
+    b.trading.cancel_orders = lambda: None
+    assert "DDD" in b.close_all()["failed"]
+
+
+def test_close_all_closes_a_short(b):
+    b.trading.open = []
+    b.trading.held = [position("SSS", "-5")]
+    b.trading.held[0].side = "short"
+    b.trading.bulk = [bulk("SSS", 500)]
+    b.trading.close_position = lambda s: b.trading.open.append(order(id="c", symbol=s, side="buy", type="market", qty="5")) or b.trading.open[-1]
+    assert b.close_all() == {"submitted": ["SSS"], **CLEAN}
+
+
+# ------------------------------------------------- what counts as protection
+def test_exit_does_not_cancel_a_close_that_is_already_waiting(b):
+    b.trading.open = [order(id="mkt", type="market", qty="10")]
+    assert b.exit_position("AAA")["id"] == "mkt" and b.trading.cancelled == []
+
+
+def test_stop_being_cancelled_is_not_protection(b):
+    b.trading.open = [order(id="sl", type="stop", stop_price="9", qty="10")]
+    b.trading.close_results = [api_error(403)]
+
+    def cancel(oid):
+        b.trading.open[0].status = "pending_cancel"  # and it stays that way
+
+    b.trading.cancel_order_by_id = cancel
+    with pytest.raises(ExitFailed) as e:
+        b.exit_position("AAA")
+    assert e.value.unprotected is True and "still being cancelled" in str(e.value)
+
+
+@pytest.mark.parametrize(
+    "orders, safe",
+    [
+        (BRACKET, True),
+        ([order(type="stop", stop_price="9", qty="10")], True),
+        ([order(type="stop", stop_price="9", qty="4")], False),  # covers only a part
+        ([order(type="stop", stop_price="9", qty="10", filled_qty="6")], False),
+        ([order(type="limit", limit_price="12", qty="10")], False),  # a target is no stop
+        ([order(type="stop", stop_price="9", qty="10", status="pending_cancel")], False),
+        # exits of a buy that has only partly filled are not active yet
+        ([order(id="in", side="buy", type="market", status="partially_filled", legs=BRACKET)], False),
+        ([order(id="in", side="buy", type="market", status="filled", legs=BRACKET)], True),
+        ([], False),
+    ],
+)
+def test_stop_protected(b, orders, safe):
+    b.trading.open = orders
+    assert b.stop_protected() == ({"AAA"} if safe else set())
+
+
+def test_protect_covers_a_partial_fill_once(b):
+    b.trading.open = []
+    b.protect("AAA", 4, 12, 9)
+    assert b.trading.submitted[0].qty == 4 and b.trading.submitted[0].stop_loss.stop_price == 9
+    b.trading.open = list(BRACKET)
+    b.protect("AAA", 4, 12, 9)
+    assert len(b.trading.submitted) == 1
+
+
+def test_protect_failure_is_unprotected(b):
+    b.trading.open = []
+    b.trading.submit_results = [api_error(422)] * 10
+    with pytest.raises(ExitFailed) as e:
+        b.protect("AAA", 4, 12, 9)
+    assert e.value.unprotected is True
+
+
+def test_end_order_cancels_and_returns_the_final_state(b):
+    live = order(id="b1", side="buy", status="partially_filled", qty="10", filled_qty="4")
+    b.trading.by_client_id = live
+    b.trading.cancel_order_by_id = lambda oid: setattr(live, "status", "canceled")
+    out = b.end_order("id1")
+    assert out["status"] == "canceled" and out["filled_qty"] == 4

@@ -126,3 +126,10 @@ def test_strategy_params_are_cleaned():
     assert p["oversold"] == s.params["oversold"].default
     s.evaluate(closes, closes, closes, p)  # used to crash on the fractional average
     assert s.resolve({"trend_sma": 999})["trend_sma"] == 300
+
+
+@pytest.mark.parametrize("price", [10.006, 10.02, 1.004, 0.5])
+def test_bracket_prices_stay_a_cent_away(price):
+    tp, sl = bracket_prices(price, 0.01, 0.01)
+    assert price - sl >= 0.01 - 1e-9 and tp - price >= 0.01 - 1e-9
+    assert price - sl < 0.0201 and tp - price < 0.0201

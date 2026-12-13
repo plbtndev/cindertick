@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Optional
 
 
 def round_price(p: float) -> float:
     # Alpaca accepts 2 decimals for prices >= $1, up to 4 below that.
     return round(p, 2) if p >= 1 else round(p, 4)
+
+
+def _cents_away(price: float, cents: int) -> float:
+    """A valid price at least `cents` from `price`, rounded away from it. (Rounding to
+    the nearest tick could land closer than that.)"""
+    p = Decimal(str(price)) + Decimal(cents) / 100
+    tick = Decimal("0.01") if p >= 1 else Decimal("0.0001")
+    return float(p.quantize(tick, rounding=ROUND_CEILING if cents > 0 else ROUND_FLOOR))
 
 
 def position_qty(equity: float, buying_power: float, price: float, size_pct: float) -> int:
@@ -27,9 +36,9 @@ def bracket_prices(price: float, stop_loss_pct: float, take_profit_pct: float) -
     sl = round_price(price * (1 - stop_loss_pct / 100.0)) if stop_loss_pct > 0 else None
     # Alpaca requires at least a cent between base price and each leg.
     if tp is not None and tp < price + 0.01:
-        tp = round_price(price + 0.01)
+        tp = _cents_away(price, 1)
     if sl is not None and sl > price - 0.01:
-        sl = round_price(price - 0.01)
+        sl = _cents_away(price, -1)
     if sl is not None and sl <= 0:
         raise ValueError(f"price ${price:g} is too low for a stop-loss")
     return tp, sl

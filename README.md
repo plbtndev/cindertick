@@ -24,8 +24,8 @@ It runs in one Docker container, on a Proxmox LXC or VM.
     paused. If it sees that you bought the same stock yourself in the meantime, it leaves them alone and warns you. It
     can't see an order you place at that very moment, so don't buy a stock while the bot is still closing it. If you
     close a position at Alpaca instead, the bot doesn't know that you want to be out, and protects shares that arrive
-    later. Cancel any open buy of that stock there first, wait until it shows as canceled, then check that nothing is
-    left.
+    later. So pause the bot first and wait for the app to confirm it. Then cancel any open buy of that stock at Alpaca,
+    wait until it shows as canceled, close the position and check that nothing is left.
   - No trade in the last 15 minutes on your data feed means no current price, so the bot skips that buy.
   - **Sell signal**, position held: it cancels that symbol's bracket legs and sells the position.
 - **Strategies** (you choose one and tune it from the app):
@@ -60,6 +60,9 @@ It runs in one Docker container, on a Proxmox LXC or VM.
   - The UI is reachable only through your tailnet.
   - If the API keys change to another Alpaca account (paper to live, for example), auto-trading pauses itself.
     Cooldowns, the daily halt and unfinished orders are kept separately for each account.
+    The bot can only look after the account whose keys it has. **Before you change the keys**, pause it, wait until the
+    app shows no warnings, and check at Alpaca that no buy is open and every position has the stop-loss you want. If
+    something was unfinished, the Activity tab says so after the change; put the old keys back to let the bot finish.
 
 ### Things to know
 
@@ -206,9 +209,10 @@ On your phone, open that URL with the Tailscale app connected. Log in with the p
 
 1. Run on paper long enough to trust the strategy and your settings.
 2. Generate **live** API keys in Alpaca.
-3. In `.env`, put in the live keys and set `ALPACA_PAPER=false` and `ALLOW_LIVE_TRADING=true`.
-4. Restart: `bash deploy/install.sh`. The header badge turns into a red pulsing **LIVE** badge.
-5. Auto-trading is paused, because this is a different account. Check your settings, then switch it on in the app.
+3. Pause the bot and make sure nothing is unfinished on the paper account (see **Safety** above).
+4. In `.env`, put in the live keys and set `ALPACA_PAPER=false` and `ALLOW_LIVE_TRADING=true`.
+5. Restart: `bash deploy/install.sh`. The header badge turns into a red pulsing **LIVE** badge.
+6. Auto-trading is paused, because this is a different account. Check your settings, then switch it on in the app.
 
 If only `ALPACA_PAPER=false` is set, the bot refuses to connect.
 

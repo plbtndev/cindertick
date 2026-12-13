@@ -347,6 +347,7 @@ class Engine:
                 return True
             if known is not None:
                 self._disable()
+                left = {i["symbol"] for i in self._intents().values()} | {*self._closing(), *self.state["unprotected"]}
                 # Keep the old account's state for when its keys come back: its daily
                 # halt and unfinished orders are still real. One commit, so a crash can't
                 # leave one account's state under the other's name.
@@ -366,6 +367,14 @@ class Engine:
                     "Auto-trading is paused; switch it on again when you're ready.",
                     level="warn",
                 )
+                if left:
+                    what = ", ".join("all positions" if s == EVERYTHING else s for s in sorted(left))
+                    self.store.log(
+                        "error",
+                        f"Unfinished on the previous account ({known.split(':')[0]}): {what}. The bot can't look after it "
+                        "with the new keys. Check it in Alpaca, or put the old keys back.",
+                        level="error",
+                    )
             else:
                 self.store.set_json("account_identity", identity)
             self.account = identity

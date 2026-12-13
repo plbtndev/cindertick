@@ -1001,6 +1001,23 @@ def test_old_close_all_dialog_does_not_pause_another_account(make_engine):
 
 
 # ------------------------------------------------------- account changes
+@pytest.mark.parametrize("unfinished", [True, False])
+def test_unfinished_work_on_the_old_account_is_reported(make_engine, unfinished):
+    b = FakeBroker({"AAA": FLAT})
+    eng, store = make_engine(b)
+    eng.ensure_account()
+    if unfinished:
+        eng._save_intent("c1", {"symbol": "BBB", "qty": 1, "cost": 1, "ts": 1.0, "tp": None, "sl": None})
+        eng._track_close("CCC")
+        eng._track_close("*")
+        eng._set_unprotected({"AAA": "no stop"})
+    b.account_number = "PA2"
+    eng.verify_account(b.account())
+    said = [e["message"] for e in store.events(kinds=["error"])]
+    assert len(said) == unfinished
+    assert not unfinished or "(paper): all positions, AAA, BBB, CCC." in said[0]
+
+
 def test_new_account_never_touches_the_old_ones_state(make_engine):
     b = FakeBroker({"AAA": FLAT}, positions=[pos("AAA")])
     eng, store = make_engine(b)

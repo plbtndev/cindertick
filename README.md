@@ -210,6 +210,7 @@ On your phone, open that URL with the Tailscale app connected. Log in with the p
 2. Generate **live** API keys in Alpaca.
 3. Follow steps 1 to 3 of [Changing the Alpaca account](#changing-the-alpaca-account) to leave the paper account tidy.
 4. In `.env`, put in the live keys and set `ALPACA_PAPER=false` and `ALLOW_LIVE_TRADING=true`.
+   Change `APP_PASSWORD` too, which logs out every device.
 5. Restart: `bash deploy/install.sh`. The header badge turns into a red pulsing **LIVE** badge.
 6. Auto-trading is paused, because this is a different account. Check your settings, then switch it on in the app.
 
@@ -221,14 +222,23 @@ Finish everything on the old account first. The new keys can't reach it.
 
 1. Pause the bot in the app. It still finishes what it started, so wait a few minutes until the app shows no warnings.
 2. Stop it, so that it can't send anything after your check: `docker stop cindertick`.
-3. Check the old account at Alpaca. No buy may be open, no market sell may be waiting, and every position must have the
-   stop-loss you want. If something is unfinished, start the bot again with the old keys (`docker start cindertick`),
-   let it finish, and go back to step 1.
-4. Change the keys in `.env` and run `bash deploy/install.sh`. Devices stay logged in. To log them all out, change
-   `APP_PASSWORD` as well.
+3. Check the old account at Alpaca:
+   - No buy is open, and no market sell is waiting.
+   - Every position has the stop-loss you want.
+   - Today's filled and partly filled buys all show up, either as a position or as sold. New shares can take a moment
+     to appear in the list.
 
-If something was left unfinished after all, the Activity tab says so after the change. Put the old keys back to let the
-bot finish it.
+   If something is unfinished, start the bot again with the old keys (`docker start cindertick`), let it finish, and go
+   back to step 1.
+4. Change the keys in `.env`, and the mode with them:
+   - Paper account: `ALPACA_PAPER=true` and `ALLOW_LIVE_TRADING=false`.
+   - Live account: `ALPACA_PAPER=false` and `ALLOW_LIVE_TRADING=true`.
+5. Devices stay logged in. Change `APP_PASSWORD` too if you want to log them all out, which is a good idea when you go
+   live.
+6. Run `bash deploy/install.sh`.
+
+If something was left unfinished after all, the Activity tab says so after the change. Put the old keys and the
+old mode back to let the bot finish it.
 
 ## Tests
 

@@ -23,7 +23,9 @@ It runs in one Docker container, on a Proxmox LXC or VM.
   - If shares from a buy arrive after you closed that position **in the app**, the bot sells them too, even while
     paused. If it sees that you bought the same stock yourself in the meantime, it leaves them alone and warns you. It
     can't see an order you place at that very moment, so don't buy a stock while the bot is still closing it. If you
-    close a position at Alpaca instead, the bot doesn't know that you want to be out: check there that nothing is left.
+    close a position at Alpaca instead, the bot doesn't know that you want to be out, and protects shares that arrive
+    later. Cancel any open buy of that stock there first, wait until it shows as canceled, then check that nothing is
+    left.
   - No trade in the last 15 minutes on your data feed means no current price, so the bot skips that buy.
   - **Sell signal**, position held: it cancels that symbol's bracket legs and sells the position.
 - **Strategies** (you choose one and tune it from the app):

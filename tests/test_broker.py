@@ -10,7 +10,7 @@ from alpaca.common.exceptions import APIError
 from alpaca.trading.requests import LimitOrderRequest, StopOrderRequest
 
 from app import broker as broker_mod
-from app.broker import HTTP_TIMEOUT, Broker, ExitFailed, OrderRejected, OrderUncertain
+from app.broker import HTTP_TIMEOUT, Broker, ExitFailed, OrderRejected, OrderUncertain, OtherShares
 
 
 def api_error(status, message="nope"):
@@ -77,7 +77,8 @@ class FakeClient:
         self.open.append(order(id=oid, symbol=symbol, type="market", qty=qty))
         return self.open[-1]
 
-    def close_position(self, symbol):
+    def close_position(self, symbol, close_options=None):
+        self.close_qty = close_options and close_options.qty
         if not self.close_results:
             return self.liquidate(symbol)
         return self._give(self.close_results.pop(0) if len(self.close_results) > 1 else self.close_results[0])
@@ -311,7 +312,7 @@ def test_close_all_closes_a_short(b):
     b.trading.held = [position("SSS", "-5")]
     b.trading.held[0].side = "short"
     b.trading.bulk = [bulk("SSS", 500)]
-    b.trading.close_position = lambda s: b.trading.open.append(order(id="c", symbol=s, side="buy", type="market", qty="5")) or b.trading.open[-1]
+    b.trading.close_position = lambda s, options=None: b.trading.open.append(order(id="c", symbol=s, side="buy", type="market", qty="5")) or b.trading.open[-1]
     assert b.close_all() == {"submitted": ["SSS"], **CLEAN}
 
 
@@ -368,7 +369,7 @@ def test_exit_waits_for_a_pending_buy_before_it_touches_the_stop(b):
         return out
 
     t.cancel_order_by_id, t.get_orders = slow_cancel, slow_get
-    t.close_position = lambda s: log.append("sell") or close(s)
+    t.close_position = lambda s, options: log.append("sell") or close(s)
     assert b.exit_position("AAA")["qty"] == 12
     assert log[:3] == ["buy", "still there", "gone"] and sorted(log[3:5]) == ["sl", "tp"] and log[5] == "sell"
 
@@ -464,10 +465,42 @@ def test_trades_since_reads_the_whole_history(b, monkeypatch):
 
     b.trading.get_orders = get_orders
     assert b.trades_since(our_buy(b))["net"] == 10 + 9
+    assert all(at(-101 * 1440) < f.after < at(-99 * 1440) for f in filters)  # no order lives longer
     assert filters[0].status.value == "all" and filters[0].nested is True and filters[0].symbols == ["AAA"]
     monkeypatch.setattr(broker_mod, "HISTORY_PAGES", 3)
     with pytest.raises(RuntimeError, match="too many"):
         b.trades_since(our_buy(b))
+
+
+def test_new_stop_next_to_an_unknown_position_is_not_called_safe(b):
+    t = b.trading
+    t.open = [order(id="buy", side="buy", type="market", qty="9")]
+
+    def stuck(oid):
+        t.cancelled.append(oid)
+        t.open, t.held = [*t.open, *BRACKET], requests.ReadTimeout("down")
+
+    t.cancel_order_by_id = stuck
+    with pytest.raises(ExitFailed) as e:
+        b.exit_position("AAA")
+    assert e.value.unprotected is True and t.cancelled == ["buy"]
+
+
+@pytest.mark.parametrize("held", ["10", "100", "1234567", "123.456789"])
+def test_late_shares_are_sold_by_number(b, held):
+    b.trading.held = [position(qty=held)]
+    assert b.exit_position("AAA", only=float(held))["id"] == "mkt" and b.trading.close_qty == held
+    b.trading.open = list(BRACKET)
+    assert b.exit_position("AAA")["id"] == "mkt" and b.trading.close_qty is None
+
+
+@pytest.mark.parametrize("held, other_buy", [("15", False), ("10", True)])
+def test_late_shares_are_left_alone_next_to_others(b, held, other_buy):
+    b.trading.held = [position(qty=held)]
+    b.trading.open = [*BRACKET, *([order(id="u", side="buy", type="limit", qty="5")] if other_buy else [])]
+    with pytest.raises(OtherShares):
+        b.exit_position("AAA", only=10)
+    assert b.trading.cancelled == [] and not hasattr(b.trading, "close_qty")
 
 
 @pytest.mark.parametrize("lookup_fails", [False, True])

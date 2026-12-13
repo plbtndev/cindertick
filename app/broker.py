@@ -17,6 +17,7 @@ from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.trading.client import TradingClient
 from alpaca.trading.enums import OrderClass, OrderSide, QueryOrderStatus, TimeInForce
 from alpaca.trading.requests import (
+    ClosePositionRequest,
     GetOrdersRequest,
     LimitOrderRequest,
     MarketOrderRequest,
@@ -43,7 +44,10 @@ HTTP_TIMEOUT = (5, 20)
 MAX_PRICE_AGE = timedelta(minutes=15)
 CLOSE_ATTEMPTS = 10
 CLOSE_RETRY_SECONDS = 0.5
-# Orders read at once (Alpaca's maximum), and how often, to get a symbol's whole history.
+# How far back an order can have been placed and still fill now. Alpaca cancels orders
+# after 90 days: https://docs.alpaca.markets/us/docs/orders-at-alpaca
+ORDER_LIFETIME = timedelta(days=100)
+# Orders read at once (Alpaca's maximum), and how often, to get all of those.
 HISTORY_PAGE = 500
 HISTORY_PAGES = 40
 # How far Alpaca's position list may be behind its orders.
@@ -69,6 +73,10 @@ class ExitFailed(RuntimeError):
         super().__init__(message)
         self.unprotected = unprotected
         self.selling = selling
+
+
+class OtherShares(RuntimeError):
+    """The position may contain shares that nobody asked us to sell. Nothing was done."""
 
 
 class _TimeoutAdapter(HTTPAdapter):
@@ -312,15 +320,20 @@ class Broker:
                 raise OrderRejected(str(e)) from e
             raise OrderUncertain(f"{symbol}: {e}") from e
 
-    def exit_position(self, symbol: str) -> dict:
+    def exit_position(self, symbol: str, only: Optional[float] = None) -> dict:
         """Cancel this symbol's open orders (bracket legs hold the shares), then
-        liquidate. If that fails, put the cancelled protection back."""
+        liquidate. If that fails, put the cancelled protection back.
+
+        `only` is for shares of one buy that came late. Never sells more than that, and
+        raises OtherShares if more are held or another buy is open."""
         orders = self._open_orders_with_legs(symbol)
         position = self._position(symbol)
         closing = [o for o in orders if position and self._closes(o, position)]
         if position and closing and self._remaining(closing) >= abs(position["qty"] or 0):
             return closing[0]  # already being closed: don't cancel that and start over
         buys = [o for o in orders if o["side"] == "buy"]
+        if only is not None and (buys or (position and position["qty"] > only)):
+            raise OtherShares(symbol)
         rest = [o for o in orders if o not in buys]
         self._cancel(buys)
         if buys and not self._wait_for_buys(symbol):
@@ -331,7 +344,7 @@ class Broker:
                 rest = [o for o in self._open_orders_with_legs(symbol) if o["side"] != "buy"]
                 position = self._position(symbol)
             except Exception as e:  # noqa: BLE001
-                if had_stop:
+                if had_stop or self._covered(rest, need_stop=True) > 0:
                     raise ExitFailed(
                         f"Could not close {symbol}: a buy order is still being cancelled, and Alpaca can't be asked what "
                         f"its stop-loss covers ({e}). Check this position in Alpaca now.",
@@ -347,7 +360,7 @@ class Broker:
                     unprotected=partly,
                 )
         self._cancel(rest)
-        return self._close_or_protect(symbol, orders)
+        return self._close_or_protect(symbol, orders, only)
 
     def close_all(self) -> dict:
         """Cancel every order and liquidate every position.
@@ -487,7 +500,7 @@ class Broker:
         placed = datetime.fromisoformat(buy["submitted_at"])
         ended = datetime.fromisoformat(buy["ended_at"]) if buy["ended_at"] else None
         start = (datetime.fromisoformat(since) if since else placed) - READ_MARGIN
-        orders, own = self._history(buy["symbol"], buy["id"])
+        orders, own = self._history(buy["symbol"], buy["id"], start - ORDER_LIFETIME)
         net, sold, others_bought = buy["filled_qty"] or 0.0, 0.0, False
         for o in orders:
             is_buy = o["side"] == "buy"
@@ -509,16 +522,21 @@ class Broker:
                 sold += qty
         return {"net": net, "sold": sold, "others_bought": others_bought}
 
-    def _history(self, symbol: str, buy_id: str) -> tuple[list[dict], set[str]]:
-        """All orders of a symbol except one buy, each once, and the ids of that buy's
-        exits. Raises if there are too many to read: half a history proves nothing."""
+    def _history(self, symbol: str, buy_id: str, after: datetime) -> tuple[list[dict], set[str]]:
+        """All orders of a symbol placed since `after` except one buy, each once, and the
+        ids of that buy's exits. Raises if they can't all be read: half of them prove nothing."""
         orders: dict[str, dict] = {}
         own: set[str] = set()
         until: Optional[datetime] = None
         for _ in range(HISTORY_PAGES):
             page = self.trading.get_orders(
                 filter=GetOrdersRequest(
-                    status=QueryOrderStatus.ALL, limit=HISTORY_PAGE, nested=True, symbols=[symbol], until=until
+                    status=QueryOrderStatus.ALL,
+                    limit=HISTORY_PAGE,
+                    nested=True,
+                    symbols=[symbol],
+                    after=after,
+                    until=until,
                 )
             )
             stack = [(o, str(o.id)) for o in page]
@@ -632,11 +650,12 @@ class Broker:
             < abs(p["qty"] or 0)
         ]
 
-    def _close_or_protect(self, symbol: str, cancelled: list[dict]) -> dict:
+    def _close_or_protect(self, symbol: str, cancelled: list[dict], only: Optional[float] = None) -> dict:
         last_err: Optional[Exception] = None
+        options = ClosePositionRequest(qty=f"{only:.9f}".rstrip("0").rstrip(".")) if only is not None else None
         for _ in range(CLOSE_ATTEMPTS):  # cancels take a moment to release held qty
             try:
-                return self._order(self.trading.close_position(symbol))
+                return self._order(self.trading.close_position(symbol, options))
             except Exception as e:  # noqa: BLE001
                 last_err = e
                 if not isinstance(e, APIError) or e.status_code == 404:

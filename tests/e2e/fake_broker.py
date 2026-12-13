@@ -106,7 +106,7 @@ class FakeBroker:
         self.calls.append(("buy", symbol, qty))
         return {"id": f"b-{symbol}", "symbol": symbol}
 
-    def exit_position(self, symbol):
+    def exit_position(self, symbol, only=None):
         self.calls.append(("exit", symbol))
         self._positions = [p for p in self._positions if p["symbol"] != symbol]
         return {"id": f"x-{symbol}", "symbol": symbol}

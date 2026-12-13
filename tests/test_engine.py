@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from app.broker import Candle, ExitFailed, OrderRejected, OrderUncertain
+from app.broker import Candle, ExitFailed, OrderRejected, OrderUncertain, OtherShares
 from app.config import Settings
 from app.engine import Conflict, Engine
 from app.store import BotSettings, Store
@@ -106,8 +106,9 @@ class FakeBroker:
         self.known_orders[client_order_id] = known(symbol, qty)
         return {"id": "x", "symbol": symbol}
 
-    def exit_position(self, symbol):
+    def exit_position(self, symbol, only=None):
         self.exited.append(symbol)
+        self.only = only
         return {"id": "y", "symbol": symbol}
 
 
@@ -438,7 +439,7 @@ def test_cooldown_is_saved_even_if_the_cycle_dies_later(make_engine):
 def test_unprotected_position_is_flagged_until_it_is_covered(make_engine):
     b = FakeBroker({"AAA": SELL_SERIES}, positions=[pos("AAA")])
 
-    def fail(symbol):
+    def fail(symbol, only):
         raise ExitFailed("no stop on AAA", unprotected=True)
 
     b.exit_position = fail
@@ -579,7 +580,7 @@ def test_close_all_undoes_a_buy_that_arrives_later(make_engine):
     assert b.exited == [] and pending(store) == ["AAA"]  # not in the position list yet
     b._positions, b.idle = [pos("AAA", 555)], {"AAA"}
     eng.settle()
-    assert b.exited == ["AAA"] and pending(store) == []
+    assert b.exited == ["AAA"] and b.only == 555 and pending(store) == []
 
 
 @pytest.mark.parametrize("sold, held", [(555, 7), (0, 600)])
@@ -705,7 +706,7 @@ def test_interrupted_exit_is_picked_up_after_a_restart(make_engine):
     b = FakeBroker({"AAA": FLAT}, positions=[pos("AAA")])
     eng, store = make_engine(b)
 
-    def power_cut(symbol):  # after the stop was cancelled, before the sell was sent
+    def power_cut(symbol, only):  # after the stop was cancelled, before the sell was sent
         raise KeyboardInterrupt
 
     b.exit_position, b.idle = power_cut, {"AAA"}
@@ -742,7 +743,7 @@ def test_failed_exit_that_kept_its_protection_is_not_followed(make_engine):
     b = FakeBroker({"AAA": FLAT}, positions=[pos("AAA")])
     eng, _ = make_engine(b)
 
-    def fail(symbol):
+    def fail(symbol, only):
         raise ExitFailed("put back", unprotected=False)
 
     b.exit_position = fail
@@ -755,7 +756,7 @@ def test_failed_exit_is_always_on_record(make_engine):
     b = FakeBroker({"AAA": FLAT}, positions=[pos("AAA")])
     eng, store = make_engine(b)
 
-    def fail(symbol):
+    def fail(symbol, only):
         raise ExitFailed("no stop", unprotected=True)
 
     b.exit_position, seen, save = fail, [], store.set_json
@@ -795,7 +796,7 @@ def test_stop_that_relies_on_a_waiting_sale_is_followed(make_engine):
     b = FakeBroker({"AAA": FLAT}, positions=[pos("AAA")])
     eng, _ = make_engine(b)
 
-    def fail(symbol):
+    def fail(symbol, only):
         raise ExitFailed("put back for five, five are being sold", unprotected=False, selling=True)
 
     b.exit_position, b.idle, b.selling = fail, {"AAA"}, {"AAA"}
@@ -966,12 +967,22 @@ def test_shares_the_user_bought_since_are_never_sold(make_engine):
     assert "were not sold" in eng.state["unprotected"]["AAA"] and pending(store) == []
 
 
+def test_shares_bought_at_the_last_moment_are_not_sold(make_engine):
+    b, eng, store = partial(make_engine, age=5)
+    eng.close_position("AAA")
+    b.idle = {"AAA"}
+    b.exit_position = lambda symbol, only: (_ for _ in ()).throw(OtherShares(symbol))
+    eng.settle()
+    assert len(b.protected) == 1 and pending(store) == []
+    assert "were not sold" in eng.state["unprotected"]["AAA"]
+
+
 @pytest.mark.parametrize("fails", [False, True])
 def test_strategy_exit_also_sells_what_a_buy_still_delivers(make_engine, fails):
     b, eng, store = partial(make_engine, age=5)
     b.series["AAA"] = SELL_SERIES
     if fails:
-        b.exit_position = lambda s: (_ for _ in ()).throw(ExitFailed("put back", unprotected=False))
+        b.exit_position = lambda s, only: (_ for _ in ()).throw(ExitFailed("put back", unprotected=False))
     eng.cycle()
     intent = next(iter(store.get_json("pending_orders").values()))
     assert bool(intent.get("flatten")) is not fails  # after a failure the strategy decides again
@@ -985,8 +996,8 @@ def test_old_close_all_dialog_does_not_pause_another_account(make_engine):
         eng.close_all("paper:OTHER")
     assert store.bot_settings().enabled is True
     with pytest.raises(Conflict):
-        eng.close_all("")  # the page knew no account: pausing is still right
-    assert store.bot_settings().enabled is False
+        eng.close_all("")
+    assert store.bot_settings().enabled is True
 
 
 # ------------------------------------------------------- account changes

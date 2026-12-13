@@ -102,7 +102,7 @@ class StubBroker:
     def find_order(self, client_order_id):
         return None
 
-    def exit_position(self, symbol):
+    def exit_position(self, symbol, only=None):
         if self.exit_error:
             raise self.exit_error
         self.closed.append(symbol)

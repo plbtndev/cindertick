@@ -11,7 +11,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
-from .broker import ENDED, ExitFailed, OrderRejected
+from .broker import ENDED, ExitFailed, OrderRejected, OtherShares
 from .config import Settings
 from .risk import bracket_prices, daily_loss_breached, daily_pl_pct, position_qty
 from .store import Store
@@ -209,7 +209,7 @@ class Engine:
                 self._save_intent(client_id, {**intent, "flatten": True})
 
     def _close_all(self, confirmed: Optional[str]) -> dict:
-        if confirmed and self.account and confirmed != self.account:
+        if confirmed is not None and self.account and confirmed != self.account:
             self.confirm_account(confirmed)  # refuses; don't pause an account nobody meant
         self._disable()
         b = self.broker
@@ -238,12 +238,12 @@ class Engine:
             result["submitted"] = [s for s in result["submitted"] if s not in result["failed"]]
             return result
 
-    def _exit(self, b: Any, symbol: str) -> dict:
+    def _exit(self, b: Any, symbol: str, only: Optional[float] = None) -> dict:
         # Followed from before its stop-loss is cancelled (so also if we are interrupted)
         # until it is sold. An accepted closing order isn't a sale yet.
         self._track_close(symbol)
         try:
-            order = b.exit_position(symbol)
+            order = b.exit_position(symbol, only)
         except ExitFailed as e:
             if e.unprotected:  # saved first: if we are interrupted, one of the two must exist
                 self._set_unprotected({**self.state["unprotected"], symbol: str(e)})
@@ -253,6 +253,14 @@ class Engine:
         if order.get("status") == "no_position":
             self._untrack_close(symbol)
         return order
+
+    def _sell_late(self, b: Any, symbol: str, qty: float) -> bool:
+        """Finish a close for shares that came late. False if others turned up meanwhile."""
+        try:
+            self._exit(b, symbol, qty)
+            return True
+        except OtherShares:
+            return False
 
     def _track_close(self, symbol: str) -> None:
         self.store.set_json("closing", {**self._closing(), symbol: 0})
@@ -528,7 +536,7 @@ class Engine:
         if filled and flatten:
             if sym not in b.unclosed():
                 self._track_close(sym)  # everything that is held is being sold already
-            elif position["qty"] > left or trades["others_bought"]:
+            elif position["qty"] > left or trades["others_bought"] or not self._sell_late(b, sym, position["qty"]):
                 # Shares you bought yourself are or may be among them, and nobody asked us
                 # to sell those. Protect as many as came late and leave the rest to the user.
                 if filled < intent["qty"] and not b.protect(sym, left, intent["tp"], intent["sl"], client_id):
@@ -539,8 +547,6 @@ class Engine:
                     "may hold others as well. Sell them yourself, or give the whole position a stop-loss.",
                     True,
                 )
-            else:
-                self._exit(b, sym)  # finishes "close all"
         elif 0 < filled < intent["qty"]:
             if not b.protect(sym, left, intent["tp"], intent["sl"], client_id):
                 return "open"

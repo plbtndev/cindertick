@@ -1,0 +1,26 @@
+# secrets & runtime data
+.env
+data/
+data-demo/
+tailscale-state/
+.deploy-mode
+*.db
+*.db-wal
+*.db-shm
+secret.key
+
+# python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# playwright
+test-results/
+playwright-report/
+
+# editors / os
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

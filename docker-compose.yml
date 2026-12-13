@@ -1,0 +1,48 @@
+# Default deployment: the bot + a Tailscale sidecar.
+# The UI is reachable ONLY over your tailnet at https://<TS_HOSTNAME>.<tailnet>.ts.net
+#   docker compose up -d --build
+services:
+  tailscale:
+    image: tailscale/tailscale:stable
+    container_name: cindertick-tailscale
+    hostname: ${TS_HOSTNAME:-cindertick}
+    # Not root, no capabilities: userspace networking needs neither.
+    # deploy/install.sh gives this uid ownership of ./tailscale-state.
+    user: "1000:1000"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      # Needed only until the device has joined; after that you can blank it in .env.
+      - TS_AUTHKEY=${TS_AUTHKEY:-}
+      - TS_AUTH_ONCE=true
+      - TS_HOSTNAME=${TS_HOSTNAME:-cindertick}
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_SOCKET=/tmp/tailscaled.sock
+      - TS_SERVE_CONFIG=/config/serve.json
+      # Userspace networking: no /dev/net/tun or NET_ADMIN needed, so it works
+      # unchanged inside an unprivileged Proxmox LXC.
+      - TS_USERSPACE=true
+    volumes:
+      - ./tailscale-state:/var/lib/tailscale
+      - ./deploy/tailscale:/config:ro
+    restart: unless-stopped
+
+  bot:
+    build: .
+    image: cindertick:latest
+    container_name: cindertick
+    # Share the Tailscale container's network so `tailscale serve` can proxy
+    # https://... -> http://127.0.0.1:8000
+    network_mode: service:tailscale
+    env_file: .env
+    environment:
+      - DATA_DIR=/data
+      - COOKIE_SECURE=${COOKIE_SECURE:-true}
+    volumes:
+      - ./data:/data
+    depends_on:
+      - tailscale
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }

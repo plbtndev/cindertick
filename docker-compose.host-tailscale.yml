@@ -1,0 +1,24 @@
+# Alternative: Tailscale is installed on the LXC/VM itself (not in Docker).
+# The bot listens on localhost only; publish it with:
+#   sudo tailscale serve --bg 8000
+#   docker compose -f docker-compose.host-tailscale.yml up -d --build
+services:
+  bot:
+    build: .
+    image: cindertick:latest
+    container_name: cindertick
+    env_file: .env
+    environment:
+      - DATA_DIR=/data
+      - COOKIE_SECURE=${COOKIE_SECURE:-true}
+      # `tailscale serve` on the host reaches us through Docker's gateway address, which
+      # varies. Trusting any sender is safe here: the port below is localhost-only.
+      - FORWARDED_ALLOW_IPS=*
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }

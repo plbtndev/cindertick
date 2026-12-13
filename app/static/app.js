@@ -226,15 +226,18 @@ async function freshStatus() {
 $("#bot-toggle").addEventListener("change", async (e) => {
   const on = e.target.checked;
   try {
+    let mode;
     if (on) {
       const s = await freshStatus();
+      mode = s.mode; // the server refuses if it is no longer in the mode we show here
       if (!(await confirmSheet("Start auto-trading?", `The bot will ${ACCOUNT_WARNING[s.mode]} during market hours.`, "Start"))) {
         e.target.checked = false;
         return;
       }
     }
-    await api("/bot/enable", { method: "POST", body: { enabled: on } });
-    toast(on ? "Auto-trading on" : "Auto-trading paused");
+    const r = await api("/bot/enable", { method: "POST", body: { enabled: on, mode } });
+    if (r.in_flight) toast("Paused, but one order was still being sent. Check Orders.", true);
+    else toast(on ? "Auto-trading on" : "Auto-trading paused");
   } catch (err) {
     e.target.checked = !on;
     toast(err.message, true);
@@ -250,7 +253,7 @@ $("#run-now").addEventListener("click", async (e) => {
     const s = await freshStatus();
     if (s.enabled && !(await confirmSheet("Run a cycle now?", `If there are signals, the bot will ${ACCOUNT_WARNING[s.mode]} right away.`, "Run now"))) return;
     btn.textContent = "Scanning…";
-    const r = await api("/bot/run", { method: "POST", body: { dry_run: !s.enabled } });
+    const r = await api("/bot/run", { method: "POST", body: { dry_run: !s.enabled, mode: s.mode } });
     if (r.error) toast(r.error, true);
     else if (r.skipped) toast(r.skipped);
     else toast(`Done · ${r.orders.length} buy${r.orders.length === 1 ? "" : "s"}, ${r.exits.length} exit${r.exits.length === 1 ? "" : "s"}${r.dry_run ? " (dry run)" : ""}`);
@@ -427,6 +430,7 @@ $("#close-all").addEventListener("click", async () => {
     const r = await api("/positions/close-all", { method: "POST" });
     const failed = Object.keys(r.failed);
     if (failed.length) toast(`NOT closed: ${failed.join(", ")}. See Activity and check Alpaca.`, true);
+    else if (r.unconfirmed) toast("Could not confirm the result. Check your positions in Alpaca.", true);
     else toast(r.submitted.length ? `Closing ${r.submitted.join(", ")}` : "Nothing to close. Orders cancelled, bot paused.");
   } catch (err) {
     toast(err.message, true);

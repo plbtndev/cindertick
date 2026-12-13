@@ -155,7 +155,7 @@ def positions():
     b = broker()
     out = b.positions()
     if engine.state["unprotected"]:
-        engine.refresh_unprotected({p["symbol"] for p in out}, b.orders(status="open", limit=500))
+        engine.refresh_unprotected(b)
     return out
 
 
@@ -210,28 +210,43 @@ def put_bot_settings(body: dict[str, Any]):
     return {"settings": new.model_dump()}
 
 
+def require_mode(confirmed: Optional[str]) -> None:
+    """The user confirmed a dialog that named live or paper. Refuse if the server has
+    been restarted in the other mode since."""
+    mode = "live" if cfg.live else "paper"
+    if confirmed != mode:
+        raise HTTPException(409, f"This server is trading on a {mode.upper()} account. Check, then confirm again.")
+
+
 class EnableBody(BaseModel):
     enabled: bool
+    mode: Optional[str] = None  # the mode the user confirmed; needed to enable
 
 
 @app.post("/api/bot/enable", dependencies=[Authed])
 def enable_bot(body: EnableBody):
     if body.enabled:
+        require_mode(body.mode)
         err = engine.broker_error()
         if err:
             raise HTTPException(503, err)
-    engine.set_enabled(body.enabled)
+    drained = engine.set_enabled(body.enabled)
     store.log("system", "Auto-trading ENABLED" if body.enabled else "Auto-trading paused", level="warn" if body.enabled else "info")
+    if not drained:
+        store.log("system", "Paused, but one order was still being sent. Check your orders.", level="warn")
     engine.poke()
-    return {"enabled": store.bot_settings().enabled}
+    return {"enabled": store.bot_settings().enabled, "in_flight": not drained}
 
 
 class RunBody(BaseModel):
     dry_run: bool = True  # trading has to be asked for
+    mode: Optional[str] = None  # as for enabling
 
 
 @app.post("/api/bot/run", dependencies=[Authed])
 async def run_now(body: RunBody):
+    if not body.dry_run:
+        require_mode(body.mode)
     broker()
     return await engine.run_cycle(manual=True, dry_run=body.dry_run)
 
@@ -270,6 +285,12 @@ def close_all():
     )
     for symbol, why in result["failed"].items():
         store.log("error", f"CLOSE ALL: {symbol} — {why}", level="error", symbol=symbol)
+    if result["unconfirmed"]:
+        store.log(
+            "error",
+            f"CLOSE ALL: could not confirm the result ({result['unconfirmed']}). Check your positions in Alpaca.",
+            level="error",
+        )
     return result
 
 

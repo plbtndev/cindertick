@@ -22,6 +22,10 @@ def candles(closes):
     return [Candle(t0 + timedelta(hours=i), c, c, c, c, 1000) for i, c in enumerate(closes)]
 
 
+def known(symbol, filled, status="filled"):
+    return {"id": "x", "symbol": symbol, "status": status, "filled_qty": filled}
+
+
 class FakeBroker:
     def __init__(self, series, positions=None, is_open=True, equity=100_000, last_equity=100_000):
         self.series = series
@@ -33,6 +37,8 @@ class FakeBroker:
         self.account_number = "PA1"
         self.day = "2026-01-05"
         self.known_orders = {}  # client_order_id -> order, for find_order
+        self.protected, self.stops = [], set()
+        self.blocked = {}
 
     def clock(self):
         return {"is_open": self.is_open, "timestamp": f"{self.day}T10:00:00-05:00"}
@@ -40,8 +46,21 @@ class FakeBroker:
     def find_order(self, client_order_id):
         return self.known_orders.get(client_order_id)
 
+    def end_order(self, client_order_id):
+        order = self.known_orders.get(client_order_id)
+        if order and order["status"] not in ("filled", "canceled"):
+            order["status"] = "canceled"
+        return order
+
+    def protect(self, symbol, qty, take_profit, stop_loss):
+        self.protected.append((symbol, qty, take_profit, stop_loss))
+
+    def stop_protected(self):
+        return self.stops
+
     def close_all(self):
-        return {"submitted": [p["symbol"] for p in self._positions], "failed": {}, "unprotected": []}
+        done = [p["symbol"] for p in self._positions]
+        return {"submitted": done, "failed": {}, "unprotected": [], "unconfirmed": None}
 
     def account(self):
         return {
@@ -51,6 +70,7 @@ class FakeBroker:
             "buying_power": self.equity * 2,
             "trading_blocked": False,
             "account_blocked": False,
+            **self.blocked,
         }
 
     def positions(self):
@@ -67,6 +87,7 @@ class FakeBroker:
 
     def buy(self, symbol, qty, take_profit, stop_loss, client_order_id=None):
         self.bought.append((symbol, qty, take_profit, stop_loss))
+        self.known_orders[client_order_id] = known(symbol, qty)
         return {"id": "x", "symbol": symbol}
 
     def exit_position(self, symbol):
@@ -178,6 +199,8 @@ def test_cooldown_blocks_reentry(make_engine):
     eng.cycle()
     assert len(b.bought) == 1
     b.bought.clear()
+    eng.cycle()  # the fill is confirmed in this one, and still counts as a position
+    assert b.bought == [] and "pending" in eng.signals["AAA"]["note"]
     eng.cycle()  # position not yet reported by fake broker, but cooldown applies
     assert b.bought == []
     assert "Cooldown" in eng.signals["AAA"]["note"]
@@ -269,7 +292,7 @@ def test_close_all_waits_for_the_order_in_flight(make_engine):
 
     def close_all():
         log.append("close_all")
-        return {"submitted": [], "failed": {}, "unprotected": []}
+        return {"submitted": [], "failed": {}, "unprotected": [], "unconfirmed": None}
 
     b.buy, b.close_all = slow_buy, close_all
     cycle = threading.Thread(target=eng.cycle)
@@ -311,6 +334,10 @@ def age_intents(store, seconds):
     store.set_json("pending_orders", {k: {**v, "ts": v["ts"] - seconds} for k, v in intents.items()})
 
 
+def pending(store):
+    return [i["symbol"] for i in (store.get_json("pending_orders") or {}).values()]
+
+
 def test_uncertain_buy_reserves_its_slot_and_is_not_repeated(make_engine):
     b = FakeBroker({"AAA": BUY_SERIES, "BBB": BUY_SERIES})
     ids = make_uncertain(b)
@@ -318,7 +345,8 @@ def test_uncertain_buy_reserves_its_slot_and_is_not_repeated(make_engine):
     eng.cycle()
     assert len(ids) == 1  # BBB had no slot left
     assert "unknown" in eng.signals["AAA"]["note"]
-    eng.cycle()  # Alpaca doesn't know it yet, and it is too early to give up
+    age_intents(store, 3600)
+    eng.cycle()  # time alone proves nothing: the order may still reach Alpaca
     assert len(ids) == 1 and list(store.get_json("pending_orders")) == ids
 
 
@@ -327,21 +355,23 @@ def test_uncertain_buy_is_settled_when_alpaca_has_it(make_engine):
     ids = make_uncertain(b)
     eng, store = make_engine(b)
     eng.cycle()
-    b.known_orders[ids[0]] = {"id": "z", "symbol": "AAA", "status": "filled"}
+    b.known_orders[ids[0]] = known("AAA", 555)
     b._positions = [pos("AAA")]
     eng.cycle()
     assert store.get_json("pending_orders") == {} and len(ids) == 1
     assert any("confirmed" in e["message"] for e in store.events(kinds=["trade"]))
 
 
-def test_uncertain_buy_is_dropped_when_alpaca_never_got_it(make_engine):
+def test_uncertain_buy_is_dropped_the_next_trading_day(make_engine):
     b = FakeBroker({"AAA": BUY_SERIES})
     make_uncertain(b)
     eng, store = make_engine(b)
     eng.cycle()
-    age_intents(store, 120)
+    b.day = "2026-01-06"
+    b.series = {"AAA": FLAT}
     eng.cycle()
-    assert store.get_json("pending_orders") == {}
+    assert pending(store) == []
+    assert any("never reached" in e["message"] for e in store.events())
 
 
 def test_rejected_buy_frees_its_slot(make_engine):
@@ -356,7 +386,7 @@ def test_rejected_buy_frees_its_slot(make_engine):
     b.buy = reject_aaa
     eng, store = make_engine(b, max_positions=1)
     eng.cycle()
-    assert [x[0] for x in b.bought] == ["BBB"] and store.get_json("pending_orders") == {}
+    assert [x[0] for x in b.bought] == ["BBB"] and pending(store) == ["BBB"]
 
 
 def test_cooldown_is_saved_even_if_the_cycle_dies_later(make_engine):
@@ -373,7 +403,7 @@ def test_cooldown_is_saved_even_if_the_cycle_dies_later(make_engine):
     with pytest.raises(KeyboardInterrupt):
         eng.cycle()
     assert "AAA" in store.get_json("cooldowns")
-    assert [i["symbol"] for i in store.get_json("pending_orders").values()] == ["BBB"]
+    assert pending(store) == ["AAA", "BBB"]
 
 
 # ------------------------------------------------------- exits and accounts
@@ -387,10 +417,13 @@ def test_unprotected_position_is_flagged_until_it_is_covered(make_engine):
     eng, store = make_engine(b)
     eng.cycle()
     assert eng.state["unprotected"] == {"AAA": "no stop on AAA"}
-    # survives a restart, and clears once a sell order covers the position
+    # survives a restart, and clears once a stop covers the position
     eng2 = Engine(store, eng.cfg, broker_factory=lambda cfg: b)
     assert "AAA" in eng2.state["unprotected"]
-    eng2.refresh_unprotected({"AAA"}, [{"symbol": "AAA", "side": "sell"}])
+    eng2.refresh_unprotected(b)
+    assert "AAA" in eng2.state["unprotected"]
+    b.stops = {"AAA"}
+    eng2.refresh_unprotected(b)
     assert eng2.state["unprotected"] == {} and store.get_json("unprotected") == {}
 
 
@@ -414,7 +447,131 @@ def test_changed_account_pauses_and_clears_state(make_engine):
     out = eng.cycle()
     assert out["dry_run"] is True and b.bought == []
     assert store.bot_settings().enabled is False
-    assert store.get_json("cooldowns") == {} and store.get_json("halt_day") is None
+    assert not store.get_json("cooldowns") and store.get_json("halt_day") is None
     eng.set_enabled(True)
     eng.cycle()
     assert len(b.bought) == 1
+    # back to the first account, same day: its halt still applies
+    b.account_number = "PA1"
+    eng.set_enabled(True)
+    b.bought.clear()
+    eng.cycle()
+    assert eng.state["halted"] is True and b.bought == []
+    assert "AAA" in store.get_json("cooldowns") and pending(store) == []
+
+
+@pytest.mark.parametrize("flag", ["trading_blocked", "account_blocked"])
+def test_blocked_account_never_trades(make_engine, flag):
+    b = FakeBroker({"AAA": BUY_SERIES, "BBB": SELL_SERIES}, positions=[pos("BBB")])
+    b.blocked = {flag: True}
+    eng, _ = make_engine(b)
+    eng.cycle()
+    assert b.bought == [] and b.exited == []
+    assert "blocked" in eng.signals["AAA"]["note"] and "blocked" in eng.signals["BBB"]["note"]
+
+
+def test_stop_and_restart_while_the_cycle_waits_for_the_account(make_engine):
+    b = FakeBroker({"AAA": BUY_SERIES})
+    eng, _ = make_engine(b)
+    account = b.account
+
+    def off_and_on():
+        b.account = account
+        eng.set_enabled(False)
+        eng.set_enabled(True)
+        return account()
+
+    b.account = off_and_on
+    eng.cycle()
+    assert b.bought == []
+
+
+# ------------------------------------------------------- following buys
+def test_buy_filled_during_the_cycle_keeps_its_slot(make_engine):
+    b = FakeBroker({"AAA": BUY_SERIES, "BBB": BUY_SERIES})
+    eng, store = make_engine(b, max_positions=1, cooldown_minutes=0)
+    eng.cycle()
+    assert [x[0] for x in b.bought] == ["AAA"]
+    eng.cycle()  # filled, but neither positions nor open orders show it yet
+    assert [x[0] for x in b.bought] == ["AAA"]
+
+
+def partial(make_engine, age, **settings):
+    b = FakeBroker({"AAA": BUY_SERIES})
+    eng, store = make_engine(b, **settings)
+    eng.cycle()
+    cid = next(iter(store.get_json("pending_orders")))
+    b.known_orders[cid] = known("AAA", 10, "partially_filled")
+    age_intents(store, age)
+    return b, eng, store
+
+
+def test_partial_fill_gets_its_own_protection(make_engine):
+    b, eng, store = partial(make_engine, age=120, stop_loss_pct=2, take_profit_pct=4)
+    eng.set_enabled(False)
+    eng.settle()  # also while paused
+    assert b.protected == [("AAA", 10, 9.36, 8.82)] and pending(store) == []
+
+
+def test_recent_partial_fill_may_still_complete(make_engine):
+    b, eng, store = partial(make_engine, age=5)
+    eng.settle()
+    assert b.protected == [] and pending(store) == ["AAA"]
+
+
+def test_partial_fill_that_cannot_be_protected_is_flagged_and_retried(make_engine):
+    b, eng, store = partial(make_engine, age=120)
+    protect = b.protect
+
+    def fail(*a):
+        raise ExitFailed("AAA has no stop", unprotected=True)
+
+    b.protect = fail
+    eng.settle()
+    eng.settle()
+    assert eng.state["unprotected"] == {"AAA": "AAA has no stop"} and pending(store) == ["AAA"]
+    assert len(store.events(kinds=["error"])) == 1
+    b.protect = protect
+    eng.settle()
+    assert len(b.protected) == 1 and pending(store) == []
+
+
+def test_close_all_undoes_a_buy_that_arrives_later(make_engine):
+    b = FakeBroker({"AAA": BUY_SERIES})
+    ids = make_uncertain(b)
+    eng, store = make_engine(b)
+    eng.cycle()
+    assert "may still reach" in eng.close_all()["failed"]["AAA"]
+    b.known_orders[ids[0]] = known("AAA", 555)
+    eng.settle()  # trading is paused, the bot still finishes the job
+    assert b.exited == ["AAA"] and pending(store) == []
+
+
+def test_close_all_keeps_warnings_it_could_not_check(make_engine):
+    b = FakeBroker({"AAA": FLAT}, positions=[pos("AAA")])
+    eng, _ = make_engine(b)
+    eng._set_unprotected({"AAA": "no stop"})
+    b.close_all = lambda: {"submitted": [], "failed": {}, "unprotected": [], "unconfirmed": "timed out"}
+    eng.close_all()
+    assert eng.state["unprotected"] == {"AAA": "no stop"}
+
+
+def test_loop_settles_while_paused(make_engine, monkeypatch):
+    import asyncio
+
+    import app.engine as mod
+
+    monkeypatch.setattr(mod, "SETTLE_SECONDS", 0.05)
+    b, eng, store = partial(make_engine, age=120)
+    eng.set_enabled(False)
+
+    async def run():
+        await eng.start()
+        for _ in range(100):
+            if not pending(store):
+                break
+            await asyncio.sleep(0.02)
+        await eng.stop()
+
+    asyncio.run(run())
+    assert len(b.protected) == 1 and len(b.bought) == 1

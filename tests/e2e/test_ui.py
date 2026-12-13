@@ -175,7 +175,7 @@ def test_run_now_trades_only_after_confirmation(logged_in: Page):
     button = page.locator("#run-now")
     button.click()  # paused: a scan, no question asked
     expect(page.locator(".toast").first).to_contain_text("dry run")
-    assert bodies == [{"dry_run": True}]
+    assert bodies == [{"dry_run": True, "mode": "paper"}]
 
     patch_json(page, "/status", lambda s: s.update(enabled=True, mode="live"))
     button.click()
@@ -187,7 +187,26 @@ def test_run_now_trades_only_after_confirmation(logged_in: Page):
     button.click()
     sheet.get_by_role("button", name="Run now").click()
     expect(button).to_be_enabled()
-    assert bodies[1:] == [{"dry_run": False}]
+    assert bodies[1:] == [{"dry_run": False, "mode": "live"}]
+
+
+def test_enable_is_refused_after_the_server_changed_mode(logged_in: Page):
+    page = logged_in
+    # the dialog shows live, the server is on paper: the two no longer match
+    patch_json(page, "/status", lambda s: s.update(mode="live"))
+    page.locator(".switch").click()
+    page.locator("#confirm").get_by_role("button", name="Start").click()
+    expect(page.locator(".toast.err")).to_contain_text("PAPER account")
+    expect(page.locator("#bot-toggle")).not_to_be_checked()
+
+
+def test_pause_with_an_order_in_flight_is_reported(logged_in: Page):
+    page = logged_in
+    patch_json(page, "/status", lambda s: s.update(enabled=True))
+    expect(page.locator("#bot-toggle")).to_be_checked(timeout=20000)
+    page.route("**/api/bot/enable", lambda r: r.fulfill(json={"enabled": False, "in_flight": True}))
+    page.locator(".switch").click()
+    expect(page.locator(".toast.err")).to_contain_text("still being sent")
 
 
 def test_close_all_works_without_positions_and_names_failures(logged_in: Page):
@@ -195,7 +214,9 @@ def test_close_all_works_without_positions_and_names_failures(logged_in: Page):
     page.route("**/api/positions", lambda r: r.fulfill(json=[]))
     page.route(
         "**/api/positions/close-all",
-        lambda r: r.fulfill(json={"submitted": [], "failed": {"CCC": "A buy order is still open"}, "unprotected": []}),
+        lambda r: r.fulfill(
+            json={"submitted": [], "failed": {"CCC": "A buy order is still open"}, "unprotected": [], "unconfirmed": None}
+        ),
     )
     tab(page, "Positions")
     page.get_by_role("button", name="Close all & stop bot").click()

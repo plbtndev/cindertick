@@ -89,6 +89,9 @@ class FakeBroker:
     def find_order(self, client_order_id):
         return None
 
+    def stop_protected(self):
+        return set()
+
     # writes
     def buy(self, symbol, qty, take_profit, stop_loss, client_order_id=None):
         self.calls.append(("buy", symbol, qty))
@@ -104,7 +107,7 @@ class FakeBroker:
         closed = sorted(p["symbol"] for p in self._positions)
         self._positions = []
         self._orders = [o for o in self._orders if o["status"] not in ("new", "held")]
-        return {"submitted": closed, "failed": {}, "unprotected": []}
+        return {"submitted": closed, "failed": {}, "unprotected": [], "unconfirmed": None}
 
     def cancel_order(self, order_id):
         self.calls.append(("cancel", order_id))

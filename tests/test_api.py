@@ -67,7 +67,7 @@ def test_settings_roundtrip(client):
 
 def test_enable_refused_without_broker(client):
     login(client)
-    r = client.post("/api/bot/enable", json={"enabled": True}, headers=H)
+    r = client.post("/api/bot/enable", json={"enabled": True, "mode": "paper"}, headers=H)
     assert r.status_code == 503
 
 
@@ -85,7 +85,7 @@ class StubBroker:
         return {"id": "x", "symbol": symbol}
 
     def close_all(self):
-        return {"submitted": ["BBB"], "failed": {"AAA": "halted"}, "unprotected": ["AAA"]}
+        return {"submitted": ["BBB"], "failed": {"AAA": "halted"}, "unprotected": ["AAA"], "unconfirmed": "timed out"}
 
 
 @pytest.fixture
@@ -103,23 +103,26 @@ def test_run_is_a_dry_run_unless_asked(trading):
     seen = []
     main.engine.cycle = lambda manual, dry_run: seen.append((manual, dry_run)) or {}
     client.post("/api/bot/run", json={}, headers=H)
-    client.post("/api/bot/run", json={"dry_run": False}, headers=H)
+    client.post("/api/bot/run", json={"dry_run": False, "mode": "paper"}, headers=H)
+    for mode in ({}, {"mode": "live"}):  # not confirmed for this account
+        assert client.post("/api/bot/run", json={"dry_run": False, **mode}, headers=H).status_code == 409
     assert seen == [(True, True), (True, False)]
 
 
 def test_close_all_pauses_and_reports_failures(trading):
     client, main, _ = trading
-    assert client.post("/api/bot/enable", json={"enabled": True}, headers=H).json() == {"enabled": True}
+    assert client.post("/api/bot/enable", json={"enabled": True, "mode": "paper"}, headers=H).json()["enabled"]
     r = client.post("/api/positions/close-all", headers=H)
     assert r.json()["failed"] == {"AAA": "halted"}
     assert main.store.bot_settings().enabled is False
     assert main.engine.state["unprotected"] == {"AAA": "halted"}
-    assert any("AAA" in e["message"] for e in main.store.events(kinds=["error"]))
+    errors = " ".join(e["message"] for e in main.store.events(kinds=["error"]))
+    assert "AAA" in errors and "timed out" in errors
 
 
 def test_close_all_pauses_even_if_alpaca_is_down(trading):
     client, main, stub = trading
-    client.post("/api/bot/enable", json={"enabled": True}, headers=H)
+    client.post("/api/bot/enable", json={"enabled": True, "mode": "paper"}, headers=H)
     stub.close_all = lambda: (_ for _ in ()).throw(RuntimeError("down"))
     r = client.post("/api/positions/close-all", headers=H)
     assert r.status_code == 502 and "could not be confirmed" in r.json()["detail"]
@@ -168,3 +171,23 @@ def test_login_limit_is_per_address():
     for i in range(auth_mod.MAX_SOURCES + 50):
         a.check_password("bad", f"s{i}")
     assert len(a._failures) == auth_mod.MAX_SOURCES
+
+
+@pytest.mark.parametrize("mode", [None, "paper"])
+def test_paper_confirmation_cannot_enable_a_live_account(trading, monkeypatch, mode):
+    client, main, _ = trading
+    monkeypatch.setattr(type(main.cfg), "live", property(lambda self: True))
+    r = client.post("/api/bot/enable", json={"enabled": True, "mode": mode}, headers=H)
+    assert r.status_code == 409 and "LIVE" in r.json()["detail"]
+    assert main.store.bot_settings().enabled is False
+    assert client.post("/api/bot/enable", json={"enabled": True, "mode": "live"}, headers=H).status_code == 200
+
+
+def test_pause_says_when_an_order_is_still_being_sent(trading):
+    client, main, _ = trading
+    client.post("/api/bot/enable", json={"enabled": True, "mode": "paper"}, headers=H)
+    main.engine.drain_seconds = 0.05
+    with main.engine._trade_lock:  # held by this thread, requests run in another
+        r = client.post("/api/bot/enable", json={"enabled": False}, headers=H)
+    assert r.json() == {"enabled": False, "in_flight": True}
+    assert client.post("/api/bot/enable", json={"enabled": False}, headers=H).json()["in_flight"] is False

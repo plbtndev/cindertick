@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0e0c">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Ledger">
+  <title>Ledger · Trading Bot</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon-192.png">
+  <link rel="preload" href="/fonts/fraunces.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/familjen.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/jbmono.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <!-- ============================ LOGIN ============================ -->
+  <section id="login" class="login" hidden>
+    <form id="login-form" class="login-card" autocomplete="on">
+      <div class="brand brand-lg"><span class="brand-mark" aria-hidden="true"></span>Ledger</div>
+      <p class="login-sub">Your trading bot. Sign in to continue.</p>
+      <label class="field">
+        <span>Password</span>
+        <input id="login-password" type="password" name="password" autocomplete="current-password" required>
+      </label>
+      <button class="btn btn-primary btn-block" type="submit">Unlock</button>
+      <p id="login-error" class="form-error" role="alert"></p>
+    </form>
+  </section>
+
+  <!-- ============================= APP ============================= -->
+  <div id="app" class="app" hidden>
+    <header class="topbar">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"></span>Ledger</div>
+      <div class="topbar-right">
+        <span id="market-chip" class="chip chip-quiet">—</span>
+        <span id="mode-chip" class="chip">—</span>
+      </div>
+    </header>
+
+    <div id="broker-banner" class="banner banner-error" hidden></div>
+
+    <main id="views">
+      <!-- ------------------------------------------------ DASHBOARD -->
+      <section class="view" data-view="dashboard">
+        <div class="hero reveal">
+          <div class="eyebrow">Portfolio equity</div>
+          <div id="equity" class="hero-value">—</div>
+          <div id="day-change" class="hero-change">&nbsp;</div>
+        </div>
+
+        <div class="card chart-card reveal">
+          <div class="chart-readout" id="chart-readout">&nbsp;</div>
+          <svg id="chart" class="chart" viewBox="0 0 400 160" preserveAspectRatio="none" role="img" aria-label="Equity history"></svg>
+          <div class="seg" id="period-seg" role="tablist">
+            <button data-period="1D">1D</button>
+            <button data-period="1W">1W</button>
+            <button data-period="1M" class="on">1M</button>
+            <button data-period="3M">3M</button>
+            <button data-period="1A">1Y</button>
+          </div>
+        </div>
+
+        <div class="stats reveal">
+          <div class="stat"><span>Cash</span><b id="st-cash">—</b></div>
+          <div class="stat"><span>Buying power</span><b id="st-bp">—</b></div>
+          <div class="stat"><span>Open P/L</span><b id="st-upl">—</b></div>
+          <div class="stat"><span>Day trades</span><b id="st-dt">—</b></div>
+        </div>
+
+        <div class="card bot-card reveal" id="bot-card">
+          <div class="bot-head">
+            <div>
+              <div class="eyebrow">Auto-trading</div>
+              <div id="bot-state" class="bot-state">—</div>
+            </div>
+            <label class="switch" title="Auto-trading on/off">
+              <input id="bot-toggle" type="checkbox" aria-label="Auto-trading">
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+          </div>
+          <dl class="bot-meta">
+            <div><dt>Strategy</dt><dd id="bot-strategy">—</dd></div>
+            <div><dt>Last run</dt><dd id="bot-last">—</dd></div>
+            <div><dt>Next run</dt><dd id="bot-next">—</dd></div>
+          </dl>
+          <p id="bot-summary" class="bot-summary"></p>
+          <p id="bot-error" class="form-error"></p>
+          <button id="run-now" class="btn btn-ghost btn-block" type="button">Run cycle now</button>
+        </div>
+
+        <div class="section-head reveal">
+          <h2>Watchlist signals</h2>
+          <span id="signals-age" class="muted small"></span>
+        </div>
+        <ul id="signals" class="rows reveal"></ul>
+      </section>
+
+      <!-- ------------------------------------------------ POSITIONS -->
+      <section class="view" data-view="positions" hidden>
+        <div class="section-head">
+          <h2>Positions</h2>
+          <span id="pos-total" class="mono"></span>
+        </div>
+        <ul id="positions" class="rows"></ul>
+        <button id="close-all" class="btn btn-danger btn-block" type="button">Close all &amp; stop bot</button>
+        <p class="muted small center">Cancels every open order, liquidates all positions and pauses auto-trading.</p>
+      </section>
+
+      <!-- --------------------------------------------------- ORDERS -->
+      <section class="view" data-view="orders" hidden>
+        <div class="section-head">
+          <h2>Orders</h2>
+          <div class="seg seg-sm" id="orders-seg">
+            <button data-status="open">Open</button>
+            <button data-status="all" class="on">All</button>
+          </div>
+        </div>
+        <ul id="orders" class="rows"></ul>
+      </section>
+
+      <!-- ------------------------------------------------- ACTIVITY -->
+      <section class="view" data-view="activity" hidden>
+        <div class="section-head"><h2>Activity</h2></div>
+        <div class="filters" id="activity-filters">
+          <button data-kinds="trade,signal,risk,error,system,settings" class="on">All</button>
+          <button data-kinds="trade">Trades</button>
+          <button data-kinds="signal">Signals</button>
+          <button data-kinds="error,risk">Alerts</button>
+          <button data-kinds="cycle">Cycles</button>
+        </div>
+        <ul id="events" class="rows"></ul>
+      </section>
+
+      <!-- ------------------------------------------------- SETTINGS -->
+      <section class="view" data-view="settings" hidden>
+        <form id="settings-form" class="settings" novalidate>
+          <div class="section-head"><h2>Strategy</h2></div>
+          <div class="card">
+            <label class="field">
+              <span>Strategy</span>
+              <select id="f-strategy"></select>
+            </label>
+            <p id="strategy-desc" class="muted small"></p>
+            <div id="strategy-params" class="grid2"></div>
+            <div class="grid2">
+              <label class="field">
+                <span>Bar timeframe</span>
+                <select id="f-timeframe"></select>
+              </label>
+              <label class="field">
+                <span>Check every (min)</span>
+                <input id="f-interval" type="number" min="1" max="240" step="1" inputmode="numeric">
+              </label>
+            </div>
+          </div>
+
+          <div class="section-head"><h2>Watchlist</h2></div>
+          <div class="card">
+            <div id="watchlist" class="tags"></div>
+            <div class="tag-add">
+              <input id="f-symbol" type="text" placeholder="Add symbol, e.g. AMD" autocapitalize="characters" autocomplete="off" spellcheck="false">
+              <button id="add-symbol" class="btn btn-ghost" type="button">Add</button>
+            </div>
+          </div>
+
+          <div class="section-head"><h2>Risk</h2></div>
+          <div class="card grid2">
+            <label class="field"><span>Position size (% equity)</span><input id="f-size" type="number" min="0.1" max="100" step="0.5" inputmode="decimal"></label>
+            <label class="field"><span>Max open positions</span><input id="f-maxpos" type="number" min="1" max="50" step="1" inputmode="numeric"></label>
+            <label class="field"><span>Stop-loss %</span><input id="f-sl" type="number" min="0" max="50" step="0.1" inputmode="decimal"></label>
+            <label class="field"><span>Take-profit %</span><input id="f-tp" type="number" min="0" max="200" step="0.1" inputmode="decimal"></label>
+            <label class="field"><span>Max daily loss %</span><input id="f-dl" type="number" min="0" max="100" step="0.5" inputmode="decimal"></label>
+            <label class="field"><span>Re-entry cooldown (min)</span><input id="f-cd" type="number" min="0" max="10080" step="5" inputmode="numeric"></label>
+          </div>
+          <p class="muted small">Stop-loss and take-profit are placed on Alpaca as a bracket order, so they still protect you if this server goes down. Set either one to 0 to turn it off.</p>
+
+          <button class="btn btn-primary btn-block" type="submit">Save settings</button>
+          <p id="settings-error" class="form-error" role="alert"></p>
+        </form>
+
+        <div class="card about">
+          <dl class="bot-meta">
+            <div><dt>Mode</dt><dd id="about-mode">—</dd></div>
+            <div><dt>Account</dt><dd id="about-acct">—</dd></div>
+          </dl>
+          <button id="logout" class="btn btn-ghost btn-block" type="button">Sign out</button>
+        </div>
+      </section>
+    </main>
+
+    <nav class="tabbar" id="tabbar">
+      <button data-tab="dashboard" class="on">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17l5-6 4 3 6-8 3 3"/><path d="M3 21h18"/></svg><span>Home</span>
+      </button>
+      <button data-tab="positions">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg><span>Positions</span>
+      </button>
+      <button data-tab="orders">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4h10l3 4v12H4V8z"/><path d="M8 12h8M8 16h5"/></svg><span>Orders</span>
+      </button>
+      <button data-tab="activity">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg><span>Activity</span>
+      </button>
+      <button data-tab="settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg><span>Settings</span>
+      </button>
+    </nav>
+  </div>
+
+  <dialog id="confirm" class="sheet">
+    <form method="dialog">
+      <h3 id="confirm-title">Are you sure?</h3>
+      <p id="confirm-body" class="muted"></p>
+      <div class="sheet-actions">
+        <button value="cancel" class="btn btn-ghost">Cancel</button>
+        <button value="ok" id="confirm-ok" class="btn btn-danger">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

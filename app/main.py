@@ -48,7 +48,7 @@ async def lifespan(_: FastAPI):
     await engine.stop()
 
 
-app = FastAPI(title="Alpaca Trading Bot", lifespan=lifespan, docs_url=None, redoc_url=None)
+app = FastAPI(title="Cindertick", lifespan=lifespan, docs_url=None, redoc_url=None)
 
 
 # ------------------------------------------------------------------ helpers

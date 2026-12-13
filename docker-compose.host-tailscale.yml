@@ -5,8 +5,8 @@
 services:
   bot:
     build: .
-    image: alpaca-trading-bot:latest
-    container_name: trading-bot
+    image: cindertick:latest
+    container_name: cindertick
     env_file: .env
     environment:
       - DATA_DIR=/data

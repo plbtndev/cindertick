@@ -9,7 +9,7 @@ from collections import deque
 
 from fastapi import HTTPException, Request
 
-COOKIE = "atb_session"
+COOKIE = "cindertick_session"
 
 
 class Auth:

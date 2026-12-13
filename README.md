@@ -1,4 +1,4 @@
-# Alpaca Trading Bot — "Ledger"
+# Cindertick
 
 A self-hosted bot that trades US stocks on [Alpaca](https://alpaca.markets) automatically, with a
 mobile web app you reach from anywhere over [Tailscale](https://tailscale.com).
@@ -123,14 +123,14 @@ Pick one:
 
 ```bash
 # a) from a git remote (private GitHub/Gitea repo)
-git clone <your-repo-url> /opt/alpaca-trading-bot
+git clone <your-repo-url> /opt/cindertick
 
 # b) copy from your PC to the LXC/VM over SSH
-scp -r alpaca-trading-bot root@<ip>:/opt/
+scp -r cindertick root@<ip>:/opt/cindertick
 
 # c) from the Proxmox host into an LXC, without SSH (tar it first)
-tar czf bot.tgz alpaca-trading-bot && pct push <CTID> bot.tgz /opt/bot.tgz
-pct exec <CTID> -- tar xzf /opt/bot.tgz -C /opt
+tar czf bot.tgz -C cindertick . && pct push <CTID> bot.tgz /opt/bot.tgz
+pct exec <CTID> -- bash -c "mkdir -p /opt/cindertick && tar xzf /opt/bot.tgz -C /opt/cindertick"
 ```
 
 ## 5. Set up Tailscale
@@ -145,10 +145,10 @@ pct exec <CTID> -- tar xzf /opt/bot.tgz -C /opt
 Inside the LXC/VM:
 
 ```bash
-cd /opt/alpaca-trading-bot
+cd /opt/cindertick
 bash deploy/install.sh        # first run creates .env with a random UI password and prints it
 nano .env                     # paste ALPACA_API_KEY, ALPACA_SECRET_KEY, TS_AUTHKEY
-bash deploy/install.sh        # builds and starts; prints your https://trading-bot.<tailnet>.ts.net URL
+bash deploy/install.sh        # builds and starts; prints your https://cindertick.<tailnet>.ts.net URL
 ```
 
 On your phone, open that URL with the Tailscale app connected. Log in with the password from `.env`, then use
@@ -162,7 +162,7 @@ On your phone, open that URL with the Tailscale app connected. Log in with the p
 ## 7. Running it
 
 - **Update:** run `bash deploy/install.sh` again. It does `git pull` if there's a remote, then rebuilds and restarts.
-- **Logs:** `docker logs -f trading-bot`
+- **Logs:** `docker logs -f cindertick`
 - **Stop:** `docker compose down`. Bracket stop-losses stay active on Alpaca.
 - **Back up:** the `data/` folder (settings + activity log), plus `.env`. You can also back up the whole CT/VM with
   Proxmox Backup.

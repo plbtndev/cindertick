@@ -4,11 +4,11 @@
 services:
   tailscale:
     image: tailscale/tailscale:stable
-    container_name: trading-bot-tailscale
-    hostname: ${TS_HOSTNAME:-trading-bot}
+    container_name: cindertick-tailscale
+    hostname: ${TS_HOSTNAME:-cindertick}
     environment:
       - TS_AUTHKEY=${TS_AUTHKEY:?Set TS_AUTHKEY in .env}
-      - TS_HOSTNAME=${TS_HOSTNAME:-trading-bot}
+      - TS_HOSTNAME=${TS_HOSTNAME:-cindertick}
       - TS_STATE_DIR=/var/lib/tailscale
       - TS_SERVE_CONFIG=/config/serve.json
       # Userspace networking: no /dev/net/tun or NET_ADMIN needed, so it works
@@ -25,8 +25,8 @@ services:
 
   bot:
     build: .
-    image: alpaca-trading-bot:latest
-    container_name: trading-bot
+    image: cindertick:latest
+    container_name: cindertick
     # Share the Tailscale container's network so `tailscale serve` can proxy
     # https://... -> http://127.0.0.1:8000
     network_mode: service:tailscale

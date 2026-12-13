@@ -19,7 +19,7 @@ def main() -> None:
     ap.add_argument("--data-dir", default=None)
     args = ap.parse_args()
 
-    os.environ["DATA_DIR"] = args.data_dir or tempfile.mkdtemp(prefix="ledger-demo-")
+    os.environ["DATA_DIR"] = args.data_dir or tempfile.mkdtemp(prefix="cindertick-demo-")
     os.environ.setdefault("APP_PASSWORD", "demo")
     os.environ["ALPACA_API_KEY"] = "demo"
     os.environ["ALPACA_SECRET_KEY"] = "demo"

@@ -7,7 +7,7 @@
 set -euo pipefail
 
 CTID="${CTID:-$(pvesh get /cluster/nextid)}"
-CT_HOSTNAME="${CT_HOSTNAME:-trading-bot}"
+CT_HOSTNAME="${CT_HOSTNAME:-cindertick}"
 STORAGE="${STORAGE:-local-lvm}"            # rootfs storage
 TEMPLATE_STORAGE="${TEMPLATE_STORAGE:-local}"
 BRIDGE="${BRIDGE:-vmbr0}"
@@ -72,7 +72,7 @@ Done. CT $CTID ($CT_HOSTNAME) is running with Docker installed.
 
 Next:
   pct enter $CTID
-  git clone <your-repo-url> /opt/alpaca-trading-bot     # or copy the folder in (see README)
-  cd /opt/alpaca-trading-bot
+  git clone <your-repo-url> /opt/cindertick     # or copy the folder in (see README)
+  cd /opt/cindertick
   bash deploy/install.sh
 MSG

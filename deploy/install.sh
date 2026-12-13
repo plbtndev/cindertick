@@ -50,11 +50,11 @@ if [ "$MODE" = "sidecar" ]; then
   echo
   echo "Waiting for Tailscale..."
   for _ in $(seq 1 20); do
-    DNS="$($SUDO docker exec trading-bot-tailscale tailscale status --json 2>/dev/null | grep -o '"DNSName": *"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/; s/\.$//')" || true
+    DNS="$($SUDO docker exec cindertick-tailscale tailscale status --json 2>/dev/null | grep -o '"DNSName": *"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/; s/\.$//')" || true
     [ -n "${DNS:-}" ] && break
     sleep 2
   done
-  [ -n "${DNS:-}" ] && echo "Open: https://${DNS}" || echo "Check: docker logs trading-bot-tailscale"
+  [ -n "${DNS:-}" ] && echo "Open: https://${DNS}" || echo "Check: docker logs cindertick-tailscale"
 else
   echo "Now run (once):  sudo tailscale serve --bg 8000"
 fi

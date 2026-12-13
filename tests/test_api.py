@@ -33,7 +33,7 @@ def login(c):
 
 def test_ui_served(client):
     r = client.get("/")
-    assert r.status_code == 200 and "Ledger" in r.text
+    assert r.status_code == 200 and "Cindertick" in r.text
     assert client.get("/app.js").status_code == 200
 
 

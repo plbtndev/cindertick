@@ -1,5 +1,5 @@
 "use strict";
-/* Ledger — mobile UI for the Alpaca trading bot. Vanilla JS, no build step. */
+/* Cindertick — mobile UI for the Alpaca trading bot. Vanilla JS, no build step. */
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];

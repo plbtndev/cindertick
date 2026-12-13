@@ -47,7 +47,6 @@ class FakeClient:
         self.close_results = []  # exceptions or orders, used in turn
         self.submit_results = []
         self.by_client_id = None
-        self.legs = None
         self.bulk = []
         self.submitted, self.cancelled, self.cancelled_all = [], [], 0
 
@@ -92,10 +91,6 @@ class FakeClient:
     def submit_order(self, order_data):
         self.submitted.append(order_data)
         return self._give(self.submit_results.pop(0)) if self.submit_results else order(id="new")
-
-    def get_order_by_id(self, oid, filter):
-        assert filter.nested is True
-        return order(id=oid, legs=self.legs)
 
     def get_order_by_client_id(self, cid):
         if self.by_client_id is None:
@@ -396,47 +391,99 @@ def test_exit_keeps_the_stop_while_a_buy_cannot_be_ended(b, held, has_stop, look
         with pytest.raises(ExitFailed) as e:
             b.exit_position("AAA")
         assert t.cancelled == ["buy"]
-        assert e.value.unprotected is (held == "15") and ("10 of 15" in str(e.value)) is (held == "15")
+        # what can't be confirmed counts as unprotected
+        assert e.value.unprotected is (lookup_fails or held == "15")
+        assert ("10 of 15" in str(e.value)) is (held == "15" and not lookup_fails)
     else:
         assert b.exit_position("AAA")["id"] == "mkt"  # nothing protects it: sell now
+
+
+T0 = datetime(2026, 1, 5, 15, tzinfo=timezone.utc)
+
+
+def at(minutes):
+    return None if minutes is None else T0 + timedelta(minutes=minutes)
+
+
+def our_buy(b, ended=1, **kw):
+    """Placed at T0, partly filled, the rest cancelled."""
+    return b._order(order(**{"id": "b1", "side": "buy", "filled_qty": "10", "submitted_at": T0, "status": "canceled",
+                             "canceled_at": at(ended), **kw}))
 
 
 @pytest.mark.parametrize(
     "other, expected",
     [
-        (dict(filled_qty="5", hours=1), True),
-        (dict(filled_qty="5", hours=-1), False),  # from before our buy
-        (dict(filled_qty="5", hours=None), True),  # still filling
-        (dict(filled_qty=None, hours=1), False),
-        (dict(filled_qty="5", hours=1, id="b1"), False),  # our own
+        (dict(filled_qty="5", filled_at=at(60), status="filled"), True),
+        (dict(filled_qty="5", filled_at=at(-60), status="filled"), False),  # from before our buy
+        (dict(filled_qty="5"), True),  # still filling
+        (dict(), True),  # may fill any moment
+        (dict(canceled_at=at(60), status="canceled"), False),
+        (dict(filled_qty="5", filled_at=at(60), status="filled", id="b1"), False),  # our own
     ],
 )
-def test_bought_since(b, other, expected):
-    t0 = datetime(2026, 1, 5, 15, tzinfo=timezone.utc)
-    hours = other.pop("hours")
-    ended = None if hours is None else t0 + timedelta(hours=hours)
-    b.trading.open = [order(**{"id": "u", "side": "buy", "filled_at": ended, **other})]
-    assert b.bought_since({"id": "b1", "symbol": "AAA", "submitted_at": t0.isoformat()}) is expected
+def test_trades_since_notices_other_buys(b, other, expected):
+    b.trading.open = [order(**{"id": "u", "side": "buy", **other})]
+    assert b.trades_since(our_buy(b))["others_bought"] is expected
 
 
-def test_net_since_adds_up_every_order_of_the_symbol(b):
-    t0 = datetime(2026, 1, 5, 15, tzinfo=timezone.utc)
-    later, earlier = t0 + timedelta(hours=1), t0 - timedelta(hours=1)
-    stop = order(id="sl", filled_qty="3", status="filled", filled_at=later)
+def test_trades_since_adds_up_every_order_of_the_symbol(b):
+    stop = order(id="sl", filled_qty="3", status="filled", filled_at=at(60))
+    target = order(id="tp", filled_qty="1", status="canceled", canceled_at=at(60), legs=[stop])
     b.trading.open = [
-        order(id="b1", side="buy", filled_qty="10", status="canceled", canceled_at=later,
-              legs=[order(id="tp", filled_qty="1", status="canceled", canceled_at=later, legs=[stop])]),
+        order(id="b1", side="buy", filled_qty="10", status="canceled", canceled_at=at(1), legs=[target]),
         stop,  # listed on its own as well: counts once
-        order(id="u1", side="buy", filled_qty="5", submitted_at=earlier, status="filled", filled_at=later),
-        order(id="u2", filled_qty="2", submitted_at=later, status="partially_filled"),
-        order(id="u3", filled_qty="7", submitted_at=earlier, status="filled", filled_at=earlier),
-        order(id="u4", filled_qty="7", submitted_at=earlier, status="rejected"),
-        order(id="u5", submitted_at=later),
+        order(id="u1", side="buy", filled_qty="5", submitted_at=at(-60), status="filled", filled_at=at(60)),
+        order(id="u2", filled_qty="2", submitted_at=at(60), status="partially_filled"),
+        order(id="u3", filled_qty="7", submitted_at=at(-60), status="filled", filled_at=at(-60)),
+        order(id="u4", filled_qty="7", submitted_at=at(-60), status="rejected"),
+        order(id="u5", submitted_at=at(60)),
     ]
-    buy = {"id": "b1", "symbol": "AAA", "filled_qty": 10, "submitted_at": t0.isoformat()}
-    assert b.net_since(buy) == 10 - 1 - 3 + 5 - 2
+    assert b.trades_since(our_buy(b))["net"] == 10 - 1 - 3 + 5 - 2
     b.trading.open = []  # the list is behind: the buy itself still counts
-    assert b.net_since(buy) == 10
+    assert b.trades_since(our_buy(b))["net"] == 10
+
+
+@pytest.mark.parametrize("side, net", [("buy", 15), ("sell", 10)])
+@pytest.mark.parametrize("minute", [-3, -5.5])
+def test_trades_between_reading_the_position_and_the_buy_never_hide_shares(b, side, net, minute):
+    """The position was read at -5 and may or may not include these: assume the higher number."""
+    b.trading.open = [order(id="u", side=side, filled_qty="5", status="filled", filled_at=at(minute))]
+    assert b.trades_since(our_buy(b), at(-5).isoformat())["net"] == net
+
+
+def test_trades_since_reads_the_whole_history(b, monkeypatch):
+    monkeypatch.setattr(broker_mod, "HISTORY_PAGE", 2)
+    orders = [order(id=f"u{i}", side="buy", filled_qty="1", status="filled", submitted_at=at(i), filled_at=at(i))
+              for i in range(9, 0, -1)]
+    filters = []
+
+    def get_orders(filter):
+        filters.append(filter)
+        return [o for o in orders if filter.until is None or o.submitted_at <= filter.until][:2]
+
+    b.trading.get_orders = get_orders
+    assert b.trades_since(our_buy(b))["net"] == 10 + 9
+    assert filters[0].status.value == "all" and filters[0].nested is True and filters[0].symbols == ["AAA"]
+    monkeypatch.setattr(broker_mod, "HISTORY_PAGES", 3)
+    with pytest.raises(RuntimeError, match="too many"):
+        b.trades_since(our_buy(b))
+
+
+@pytest.mark.parametrize("lookup_fails", [False, True])
+def test_shares_that_arrive_while_waiting_for_a_buy_are_reported(b, lookup_fails):
+    t = b.trading
+    t.open = [order(id="buy", side="buy", type="market", qty="9"), *BRACKET]
+
+    def stuck(oid):
+        t.cancelled.append(oid)
+        t.held = requests.ReadTimeout("down") if lookup_fails else [position(qty="15")]
+
+    t.cancel_order_by_id = stuck
+    with pytest.raises(ExitFailed) as e:
+        b.exit_position("AAA")
+    assert e.value.unprotected is True and t.cancelled == ["buy"]
+    assert ("can't be asked" if lookup_fails else "10 of 15") in str(e.value)
 
 
 def test_exit_does_not_cancel_a_close_that_is_already_waiting(b):
@@ -503,28 +550,20 @@ def test_close_all_reports_a_market_sell_without_a_position(b):
     assert "DDD" in b.close_all()["failed"]
 
 
-def test_sold_from_counts_only_sales_of_this_buy(b):
-    t0, seen = datetime(2026, 1, 5, 15, tzinfo=timezone.utc), []
+def test_trades_since_counts_only_sales_of_this_buy_as_sold(b):
+    def sell(oid, minutes, filled):
+        return order(id=oid, filled_qty=filled, submitted_at=at(minutes), filled_at=at(90), status="filled")
 
-    def sell(oid, seconds, filled):
-        return order(id=oid, filled_qty=filled, submitted_at=t0 + timedelta(seconds=seconds))
-
-    def get_orders(filter):
-        seen.append(filter)
-        return [
-            sell("earlier", -30, "10"),  # of a holding from before the buy
-            sell("own-leg", -0.01, "3"),
-            sell("while-buying", 20, "10"),  # may have filled before the buy did
-            sell("later", 65, "1.5"),
-            sell("unfilled", 66, None),
-        ]
-
-    b.trading.get_orders, b.trading.legs = get_orders, [order(id="tp", legs=[order(id="own-leg")])]
-    buy = order(id="b1", side="buy", submitted_at=t0, canceled_at=t0 + timedelta(seconds=60))
-    assert b.sold_from(b._order(buy)) == 4.5
-    buy.canceled_at = None  # no end known: only its own exits are certain
-    assert b.sold_from(b._order(buy)) == 3
-    assert seen[0].side.value == "sell" and seen[0].status.value == "all" and seen[0].symbols == ["AAA"]
+    b.trading.open = [
+        order(id="b1", side="buy", legs=[order(id="tp", legs=[sell("own-leg", 0, "3")])]),
+        sell("earlier", -1, "10"),  # of a holding from before the buy
+        sell("while-buying", 0.5, "10"),  # may have filled before the buy did
+        sell("later", 2, "1.5"),
+        sell("unfilled", 2, None),
+    ]
+    assert b.trades_since(our_buy(b))["sold"] == 4.5
+    # no end known: only its own exits are certain
+    assert b.trades_since(our_buy(b, ended=None))["sold"] == 3
 
 
 def placed(req, **kw):

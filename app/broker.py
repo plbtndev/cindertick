@@ -17,7 +17,6 @@ from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.trading.client import TradingClient
 from alpaca.trading.enums import OrderClass, OrderSide, QueryOrderStatus, TimeInForce
 from alpaca.trading.requests import (
-    GetOrderByIdRequest,
     GetOrdersRequest,
     LimitOrderRequest,
     MarketOrderRequest,
@@ -44,6 +43,11 @@ HTTP_TIMEOUT = (5, 20)
 MAX_PRICE_AGE = timedelta(minutes=15)
 CLOSE_ATTEMPTS = 10
 CLOSE_RETRY_SECONDS = 0.5
+# Orders read at once (Alpaca's maximum), and how often, to get a symbol's whole history.
+HISTORY_PAGE = 500
+HISTORY_PAGES = 40
+# How far Alpaca's position list may be behind its orders.
+READ_MARGIN = timedelta(seconds=60)
 # An order in one of these states will never trade again.
 ENDED = {"filled", "canceled", "expired", "rejected", "replaced"}
 
@@ -322,6 +326,17 @@ class Broker:
         if buys and not self._wait_for_buys(symbol):
             # More shares may arrive after the sale. If there is a stop-loss, keep it and
             # stop here; without any, selling now is the safer choice.
+            had_stop = self._covered(rest, need_stop=True) > 0
+            try:  # the buy may have delivered more while we waited
+                rest = [o for o in self._open_orders_with_legs(symbol) if o["side"] != "buy"]
+                position = self._position(symbol)
+            except Exception as e:  # noqa: BLE001
+                if had_stop:
+                    raise ExitFailed(
+                        f"Could not close {symbol}: a buy order is still being cancelled, and Alpaca can't be asked what "
+                        f"its stop-loss covers ({e}). Check this position in Alpaca now.",
+                        unprotected=True,
+                    ) from e
             covered = self._covered(rest, need_stop=True)
             if position and covered > 0:
                 partly = covered < (position["qty"] or 0)
@@ -459,63 +474,66 @@ class Broker:
             if self._covers([o for o in orders if o["symbol"] == p["symbol"]], p, need_stop=True)
         }
 
-    def sold_from(self, buy: dict) -> float:
-        """How many of an ended buy's shares have certainly been sold: by its own exits,
-        or by orders placed once it had ended. A sale placed before that may have been
-        of other shares, so it doesn't count. All times are Alpaca's, not ours."""
+    def trades_since(self, buy: dict, since: Optional[str] = None) -> dict:
+        """What has been traded in this symbol since a buy of ours, going by all orders.
+        All times are Alpaca's. `since` is when the position was read before the buy.
+
+        net:           shares bought minus sold. Added to what was held before, it tells
+                       what the position must be by now.
+        sold:          how many of the buy's own shares seem to be sold: by its exits, or
+                       by orders placed once it had ended. Those may be of other shares.
+        others_bought: another buy has filled or is still open, so shares that are held
+                       now may not be this buy's"""
         placed = datetime.fromisoformat(buy["submitted_at"])
         ended = datetime.fromisoformat(buy["ended_at"]) if buy["ended_at"] else None
-        parent = self.trading.get_order_by_id(buy["id"], filter=GetOrderByIdRequest(nested=True))
-        own, stack = set(), list(parent.legs or [])
-        while stack:  # a stop-loss can be listed under its take-profit
-            leg = stack.pop()
-            own.add(str(leg.id))
-            stack.extend(leg.legs or [])
-        req = GetOrdersRequest(
-            status=QueryOrderStatus.ALL,
-            limit=500,
-            nested=False,
-            symbols=[buy["symbol"]],
-            side=OrderSide.SELL,
-            after=placed - timedelta(seconds=60),  # wide enough to include the legs
-        )
-        return sum(
-            _f(o.filled_qty) or 0
-            for o in self.trading.get_orders(filter=req)
-            if str(o.id) in own or (ended and o.submitted_at and o.submitted_at > ended)
-        )
-
-    def net_since(self, buy: dict) -> float:
-        """Shares of this symbol bought minus sold since `buy` was placed, over all orders.
-        Added to what was held before, it tells what the position must be by now."""
-        placed = datetime.fromisoformat(buy["submitted_at"])
-        net = buy["filled_qty"] or 0.0  # known already, even if the order list is behind
-        req = GetOrdersRequest(status=QueryOrderStatus.ALL, limit=500, nested=True, symbols=[buy["symbol"]])
-        stack, seen = list(self.trading.get_orders(filter=req)), {buy["id"]}
-        while stack:
-            raw = stack.pop()
-            stack.extend(raw.legs or [])
-            o = self._order(raw)
-            if o["id"] in seen or not o["filled_qty"]:
-                continue
-            seen.add(o["id"])
+        start = (datetime.fromisoformat(since) if since else placed) - READ_MARGIN
+        orders, own = self._history(buy["symbol"], buy["id"])
+        net, sold, others_bought = buy["filled_qty"] or 0.0, 0.0, False
+        for o in orders:
+            is_buy = o["side"] == "buy"
+            if is_buy and o["status"] not in ENDED:
+                others_bought = True
+            qty = o["filled_qty"] or 0
             last = o["ended_at"] or (o["submitted_at"] if o["status"] in ENDED else None)
-            if last is None or datetime.fromisoformat(last) >= placed:
-                net += o["filled_qty"] if o["side"] == "buy" else -o["filled_qty"]
-        return net
+            at = datetime.fromisoformat(last) if last else None
+            if not qty or (at and at < start):
+                continue
+            if is_buy:
+                net, others_bought = net + qty, True
+                continue
+            # A sale between reading the position and the buy may be part of what was read.
+            # Leaving it out can only make us look longer, never let go too early.
+            if at is None or at >= placed:
+                net -= qty
+            if o["id"] in own or (ended and o["submitted_at"] and datetime.fromisoformat(o["submitted_at"]) > ended):
+                sold += qty
+        return {"net": net, "sold": sold, "others_bought": others_bought}
 
-    def bought_since(self, buy: dict) -> bool:
-        """Has any other buy of this symbol filled since this one was placed? Then the
-        shares held now may not be this buy's."""
-        req = GetOrdersRequest(
-            status=QueryOrderStatus.ALL, limit=500, nested=False, symbols=[buy["symbol"]], side=OrderSide.BUY
-        )
-        placed = datetime.fromisoformat(buy["submitted_at"])
-        for o in map(self._order, self.trading.get_orders(filter=req)):
-            if o["id"] != buy["id"] and o["filled_qty"]:
-                if o["ended_at"] is None or datetime.fromisoformat(o["ended_at"]) >= placed:
-                    return True
-        return False
+    def _history(self, symbol: str, buy_id: str) -> tuple[list[dict], set[str]]:
+        """All orders of a symbol except one buy, each once, and the ids of that buy's
+        exits. Raises if there are too many to read: half a history proves nothing."""
+        orders: dict[str, dict] = {}
+        own: set[str] = set()
+        until: Optional[datetime] = None
+        for _ in range(HISTORY_PAGES):
+            page = self.trading.get_orders(
+                filter=GetOrdersRequest(
+                    status=QueryOrderStatus.ALL, limit=HISTORY_PAGE, nested=True, symbols=[symbol], until=until
+                )
+            )
+            stack = [(o, str(o.id)) for o in page]
+            while stack:
+                o, root = stack.pop()
+                stack.extend((leg, root) for leg in o.legs or [])
+                orders[str(o.id)] = self._order(o)
+                if root == buy_id:
+                    own.add(str(o.id))
+            if len(page) < HISTORY_PAGE:
+                orders.pop(buy_id, None)
+                return list(orders.values()), own
+            # Newest first, so go on from the oldest. Overlap a little: ids are unique.
+            until = min(o.submitted_at for o in page if o.submitted_at) + timedelta(milliseconds=1)
+        raise RuntimeError(f"too many {symbol} orders to check")
 
     def exposed(self) -> set[str]:
         """Held symbols with shares that are neither being sold nor covered by a stop."""

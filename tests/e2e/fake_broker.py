@@ -92,14 +92,8 @@ class FakeBroker:
     def stop_protected(self):
         return set()
 
-    def sold_from(self, buy):
-        return 0
-
-    def net_since(self, buy):
-        return 0
-
-    def bought_since(self, buy):
-        return False
+    def trades_since(self, buy, since=None):
+        return {"net": 0, "sold": 0, "others_bought": False}
 
     def unclosed(self):
         return set()

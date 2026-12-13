@@ -35,7 +35,7 @@ class FakeBroker:
         self.bought, self.exited = [], []
         self.open_orders = []
         self.account_number = "PA1"
-        self.day = "2026-01-05"
+        self.day = self.day_bought = "2026-01-05"
         self.known_orders = {}  # client_order_id -> order, for find_order
         self.protected, self.stops = [], set()
         # idle: no order closes all of it; selling: an order sells what the stop doesn't cover
@@ -63,14 +63,10 @@ class FakeBroker:
     def stop_protected(self):
         return self.stops
 
-    def sold_from(self, buy):
-        return self.sold.get(buy["symbol"], 0)
-
-    def net_since(self, buy):
-        return buy["filled_qty"] - self.sold.get(buy["symbol"], 0) + self.others
-
-    def bought_since(self, buy):
-        return self.user_bought
+    def trades_since(self, buy, since):
+        assert since == f"{self.day_bought}T10:00:00-05:00"  # when the cycle read the positions
+        sold = self.sold.get(buy["symbol"], 0)
+        return {"net": buy["filled_qty"] - sold + self.others, "sold": sold, "others_bought": self.user_bought}
 
     def unclosed(self):
         return self.idle
@@ -979,6 +975,18 @@ def test_strategy_exit_also_sells_what_a_buy_still_delivers(make_engine, fails):
     eng.cycle()
     intent = next(iter(store.get_json("pending_orders").values()))
     assert bool(intent.get("flatten")) is not fails  # after a failure the strategy decides again
+
+
+def test_old_close_all_dialog_does_not_pause_another_account(make_engine):
+    b = FakeBroker({"AAA": FLAT}, positions=[pos("AAA")])
+    eng, store = make_engine(b)
+    eng.ensure_account()
+    with pytest.raises(Conflict):
+        eng.close_all("paper:OTHER")
+    assert store.bot_settings().enabled is True
+    with pytest.raises(Conflict):
+        eng.close_all("")  # the page knew no account: pausing is still right
+    assert store.bot_settings().enabled is False
 
 
 # ------------------------------------------------------- account changes

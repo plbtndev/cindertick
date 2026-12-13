@@ -20,8 +20,10 @@ It runs in one Docker container, on a Proxmox LXC or VM.
     warning and the bot retries every 30 seconds. If the warning stays, check the order in Alpaca.
   - If the bot loses track of a buy (Alpaca doesn't show the order, or not all of its shares), it doesn't buy that
     symbol again until you have checked in Alpaca that it isn't there. The app shows a button for that.
-  - If shares from a buy arrive after you closed that position, the bot sells them too, even while paused. It leaves
-    them alone, with a warning, if you bought the same stock yourself in the meantime.
+  - If shares from a buy arrive after you closed that position **in the app**, the bot sells them too, even while
+    paused. If it sees that you bought the same stock yourself in the meantime, it leaves them alone and warns you. It
+    can't see an order you place at that very moment, so don't buy a stock while the bot is still closing it. If you
+    close a position at Alpaca instead, the bot doesn't know that you want to be out: check there that nothing is left.
   - No trade in the last 15 minutes on your data feed means no current price, so the bot skips that buy.
   - **Sell signal**, position held: it cancels that symbol's bracket legs and sells the position.
 - **Strategies** (you choose one and tune it from the app):

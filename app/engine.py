@@ -209,6 +209,8 @@ class Engine:
                 self._save_intent(client_id, {**intent, "flatten": True})
 
     def _close_all(self, confirmed: Optional[str]) -> dict:
+        if confirmed and self.account and confirmed != self.account:
+            self.confirm_account(confirmed)  # refuses; don't pause an account nobody meant
         self._disable()
         b = self.broker
         if confirmed is None:
@@ -397,7 +399,9 @@ class Engine:
             if order and order["status"] not in ENDED:
                 raise Conflict(found)
             position = next((p for p in b.positions() if p["symbol"] == intent["symbol"]), None)
-            lost = self._shares_missing(b, order, intent, position) if order else 0.0
+            lost = 0.0
+            if order:
+                lost = self._shares_missing(intent, b.trades_since(order, intent.get("since")), position)
             if order and not lost:
                 raise Conflict(found)
             kept = {**intent, "lost": intent.get("lost", 0) + lost, "missing": None} if position and order else None
@@ -459,10 +463,10 @@ class Engine:
         )
 
     @staticmethod
-    def _shares_missing(b: Any, order: dict, intent: dict, position: Optional[dict]) -> float:
+    def _shares_missing(intent: dict, trades: dict, position: Optional[dict]) -> float:
         """Shares the position must have, going by all orders since this buy, but that
         aren't in the list. Until that is 0, the list can't tell what became of the buy."""
-        expected = intent.get("before", 0) + b.net_since(order) - intent.get("lost", 0)
+        expected = intent.get("before", 0) + trades["net"] - intent.get("lost", 0)
         missing = expected - (position["qty"] if position else 0)
         return missing if missing > 1e-6 else 0.0
 
@@ -502,14 +506,16 @@ class Engine:
                 raise ExitFailed(self._no_stop_yet(intent), unprotected=True)
             return "open"
         flatten, left, short = intent.get("flatten"), 0.0, 0.0
+        trades: dict[str, Any] = {}
         if filled:
             position = next((p for p in b.positions() if p["symbol"] == sym), None)
             # While shares are missing from the list, do what we can with the others and
             # keep following. Only a complete list can show that ours are sold.
-            short = self._shares_missing(b, order, intent, position)
+            trades = b.trades_since(order, intent.get("since"))
+            short = self._shares_missing(intent, trades, position)
             # Of this buy's shares, how many should still be there? Alpaca doesn't say whose
             # shares a sale was of, so this only decides what to protect or sell.
-            left = filled - b.sold_from(order)
+            left = filled - trades["sold"]
         note(missing=(intent.get("missing") or time.time()) if short else None)
         if filled and (position is None or left <= 0):
             if short:
@@ -522,7 +528,7 @@ class Engine:
         if filled and flatten:
             if sym not in b.unclosed():
                 self._track_close(sym)  # everything that is held is being sold already
-            elif position["qty"] > left or b.bought_since(order):
+            elif position["qty"] > left or trades["others_bought"]:
                 # Shares you bought yourself are or may be among them, and nobody asked us
                 # to sell those. Protect as many as came late and leave the rest to the user.
                 if filled < intent["qty"] and not b.protect(sym, left, intent["tp"], intent["sl"], client_id):
@@ -764,6 +770,7 @@ class Engine:
                             "cost": qty * price,
                             "ts": ts,
                             "before": before_buy.get(sym, 0),
+                            "since": clock.get("timestamp"),  # read before the positions were
                             "tp": tp,
                             "sl": sl,
                         }

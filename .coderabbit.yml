@@ -2,10 +2,10 @@
 # CodeRabbit is the required reviewer on main. Cindertick can trade real money,
 # so the instructions below put order safety ahead of style.
 language: en-US
-tone_instructions: Be direct and concise. Put trading safety and correctness first; skip style nitpicks.
+tone_instructions: Be direct and concise. Put trading safety and correctness first.
 
 reviews:
-  profile: chill
+  profile: assertive
 
   # Approve once findings are resolved, which fills the required approval on main.
   auto_approvals:

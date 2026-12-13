@@ -1,0 +1,84 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit is the required reviewer on main. Cindertick can trade real money,
+# so the instructions below put order safety ahead of style.
+language: en-US
+tone_instructions: Be direct and concise. Put trading safety and correctness first; skip style nitpicks.
+
+reviews:
+  profile: chill
+
+  # Approve once findings are resolved, which fills the required approval on main.
+  auto_approvals:
+    enabled: true
+    # A PR that was skipped (draft, paused, too large) has not been reviewed.
+    approve_on_skipped_review: false
+    # The author can't approve their own PR with "@coderabbitai approve".
+    allow_author_approval: false
+
+  auto_review:
+    enabled: true
+    drafts: false
+    auto_incremental_review: true
+    # main dismisses approvals on every push, so reviews must never pause.
+    auto_pause_after_reviewed_commits: 0
+
+  merge_risk_instructions: |
+    High risk: anything that changes when, whether or how much the bot trades (app/engine.py,
+    app/risk.py, app/broker.py, app/strategies.py), the live-trading guard in app/config.py,
+    login (app/auth.py), or how the app is exposed on the network.
+    Low risk: docs, tests, and purely visual changes in app/static.
+
+  path_filters:
+    - "!app/static/fonts/**"
+    - "!app/static/*.png"
+
+  path_instructions:
+    - path: "app/{engine,risk,broker,strategies}.py"
+      instructions: |
+        This code places real orders. Look for paths that could trade wrongly or leave a position
+        unprotected. Invariants that must hold:
+        - Long-only: never open a short or sell more than is held.
+        - Whole-share quantities, capped by buying power and the position size setting.
+        - Entries carry the configured stop-loss and take-profit as good-till-cancelled orders held
+          by Alpaca. If bracket legs are cancelled and the exit then fails, the position is
+          unprotected: flag it.
+        - The daily loss limit, max positions and cooldown block entries but never block exits.
+        - Signals use closed bars only, never the bar still forming.
+        - No orders when auto-trading is off, the market is closed, or the account is blocked.
+        Also check for duplicate orders after retries, timeouts or restarts, overlapping cycles,
+        partial fills, stale prices, None or NaN values, and swallowed exceptions.
+
+    - path: "app/config.py"
+      instructions: |
+        Paper trading is the default. Live trading must require both ALPACA_PAPER=false and
+        ALLOW_LIVE_TRADING=true. Flag any change that weakens this or logs a secret.
+
+    - path: "app/{main,auth}.py"
+      instructions: |
+        Every /api route except health, session, login and logout must require login. Routes that
+        change state also need the X-Requested-With check. API keys, the app password and the
+        signing key must never appear in responses, logs or the activity log.
+        The alpaca-py client is blocking: flag calls made directly inside async handlers.
+
+    - path: "app/store.py"
+      instructions: |
+        SQLite is shared between the trading thread and request threads. Check locking, parameterised
+        queries, and settings read-modify-write races. Invalid saved settings must fail safe and
+        never turn auto-trading on.
+
+    - path: "app/static/**/*.{js,html}"
+      instructions: |
+        Vanilla JS with no build step; don't suggest frameworks or bundlers. Values from the API must
+        go through esc() before innerHTML. Actions that trade, close or cancel need a confirmation.
+        Live mode must stay unmistakable in the UI.
+
+    - path: "{Dockerfile,docker-compose*.yml,deploy/**}"
+      instructions: |
+        Targets an unprivileged Proxmox LXC or a VM. The app must stay reachable only over the
+        tailnet: Funnel stays off, no LAN or public port by default, and the container stays non-root.
+        Shell scripts must be safe to re-run and must not overwrite .env or the data folder.
+
+    - path: "tests/**"
+      instructions: |
+        Tests must never contact Alpaca or need real keys. Changes to trading or risk logic need tests
+        for the cases where the bot must not trade, not only the successful ones.

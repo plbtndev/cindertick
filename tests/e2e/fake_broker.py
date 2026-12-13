@@ -92,7 +92,7 @@ class FakeBroker:
     def stop_protected(self):
         return set()
 
-    def sold_since(self, symbol, ts):
+    def sold_from(self, buy):
         return 0
 
     def unclosed(self):

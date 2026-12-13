@@ -46,6 +46,7 @@ class FakeClient:
         self.close_results = []  # exceptions or orders, used in turn
         self.submit_results = []
         self.by_client_id = None
+        self.legs = None
         self.bulk = []
         self.submitted, self.cancelled, self.cancelled_all = [], [], 0
 
@@ -90,6 +91,10 @@ class FakeClient:
     def submit_order(self, order_data):
         self.submitted.append(order_data)
         return self._give(self.submit_results.pop(0)) if self.submit_results else order(id="new")
+
+    def get_order_by_id(self, oid, filter):
+        assert filter.nested is True
+        return order(id=oid, legs=self.legs)
 
     def get_order_by_client_id(self, cid):
         return self._give(self.by_client_id)
@@ -377,16 +382,32 @@ def test_close_all_reports_a_market_sell_without_a_position(b):
     assert "DDD" in b.close_all()["failed"]
 
 
-def test_sold_since_adds_up_filled_sells(b):
-    seen = []
+def test_sold_from_counts_only_sales_of_this_buy(b):
+    t0, seen = datetime(2026, 1, 5, 15, tzinfo=timezone.utc), []
+
+    def sell(oid, seconds, filled):
+        return order(id=oid, filled_qty=filled, submitted_at=t0 + timedelta(seconds=seconds))
 
     def get_orders(filter):
         seen.append(filter)
-        return [order(filled_qty="3"), order(filled_qty=None), order(filled_qty="1.5")]
+        return [
+            sell("earlier", -30, "10"),  # of a holding from before the buy
+            sell("own-leg", -0.01, "3"),
+            sell("later", 5, "1.5"),
+            sell("unfilled", 6, None),
+        ]
 
-    b.trading.get_orders = get_orders
-    assert b.sold_since("AAA", 1_700_000_000) == 4.5
+    b.trading.get_orders, b.trading.legs = get_orders, [order(id="own-leg")]
+    assert b.sold_from({"id": "b1", "symbol": "AAA", "submitted_at": t0.isoformat()}) == 4.5
     assert seen[0].side.value == "sell" and seen[0].status.value == "all" and seen[0].symbols == ["AAA"]
+
+
+def test_protect_covers_its_shares_next_to_the_users(b):
+    b.trading.held = [position("AAA", "15")]
+    b.trading.open = []
+    assert b.protect("AAA", 10, 12, 9) and b.trading.submitted[0].qty == 10
+    b.trading.open = [order(type="stop", stop_price="9", qty="10")]
+    assert b.protect("AAA", 10, 12, 9) and len(b.trading.submitted) == 1
 
 
 def test_protect_says_when_there_is_no_position(b):

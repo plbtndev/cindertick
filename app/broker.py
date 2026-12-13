@@ -16,6 +16,7 @@ from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.trading.client import TradingClient
 from alpaca.trading.enums import OrderClass, OrderSide, QueryOrderStatus, TimeInForce
 from alpaca.trading.requests import (
+    GetOrderByIdRequest,
     GetOrdersRequest,
     LimitOrderRequest,
     MarketOrderRequest,
@@ -413,8 +414,9 @@ class Broker:
             position = self._position(symbol)
             if position is None:
                 return False
-            if not self._covers(self._open_orders_with_legs(symbol), position, stop_loss is not None, whole=True):
-                self._place_exits(symbol, int(min(qty, position["qty"])), take_profit, stop_loss)
+            qty = int(min(qty, position["qty"]))
+            if self._covered(self._open_orders_with_legs(symbol), stop_loss is not None) < max(qty, 1):
+                self._place_exits(symbol, qty, take_profit, stop_loss)
             return True
         except Exception as e:  # noqa: BLE001
             raise ExitFailed(
@@ -431,14 +433,26 @@ class Broker:
             if self._covers([o for o in orders if o["symbol"] == p["symbol"]], p, need_stop=True)
         }
 
-    def sold_since(self, symbol: str, ts: float) -> float:
-        """Shares of `symbol` sold by orders placed since `ts` (unix time)."""
-        # A bracket's legs are placed together with the buy; allow for clock differences.
-        after = datetime.fromtimestamp(ts, timezone.utc) - timedelta(seconds=60)
+    def sold_from(self, buy: dict) -> float:
+        """Shares sold by this buy's own exits or by orders placed after it. Sales from
+        before it are of an earlier holding. Both times are Alpaca's, so our clock
+        doesn't matter."""
+        placed = datetime.fromisoformat(buy["submitted_at"])
+        parent = self.trading.get_order_by_id(buy["id"], filter=GetOrderByIdRequest(nested=True))
+        own = {str(leg.id) for leg in parent.legs or []}
         req = GetOrdersRequest(
-            status=QueryOrderStatus.ALL, limit=500, nested=False, symbols=[symbol], side=OrderSide.SELL, after=after
+            status=QueryOrderStatus.ALL,
+            limit=500,
+            nested=False,
+            symbols=[buy["symbol"]],
+            side=OrderSide.SELL,
+            after=placed - timedelta(seconds=60),  # wide enough to include the legs
         )
-        return sum(_f(o.filled_qty) or 0 for o in self.trading.get_orders(filter=req))
+        return sum(
+            _f(o.filled_qty) or 0
+            for o in self.trading.get_orders(filter=req)
+            if str(o.id) in own or (o.submitted_at and o.submitted_at > placed)
+        )
 
     def unclosed(self) -> set[str]:
         """Held symbols without a working order that closes all of their shares."""
@@ -475,10 +489,16 @@ class Broker:
         return sum((o["qty"] or 0) - (o["filled_qty"] or 0) for o in orders)
 
     def _covers(self, orders: list[dict], position: dict, need_stop: bool, whole: bool = False) -> bool:
-        """Do working exits cover the whole position? An order being cancelled doesn't
-        count. `whole` ignores a fraction of a share, which GTC exits can't cover."""
+        """Do working exits cover the whole position? `whole` ignores a fraction of a
+        share, which GTC exits can't cover."""
+        covered = self._covered(orders, need_stop)
+        held = position["qty"] or 0
+        return covered > 0 and covered >= (int(held) if whole else held)
+
+    def _covered(self, orders: list[dict], need_stop: bool) -> float:
+        """Shares covered by working exits. An order being cancelled doesn't count."""
         price = "stop_price" if need_stop else "limit_price"
-        covered = self._remaining(
+        return self._remaining(
             [
                 o
                 for o in orders
@@ -488,8 +508,6 @@ class Broker:
                 and not o["inactive"]
             ]
         )
-        held = position["qty"] or 0
-        return covered > 0 and covered >= (int(held) if whole else held)
 
     def _not_closing(self) -> list[dict]:
         """Positions without market orders that close all of their shares."""
@@ -582,9 +600,7 @@ class Broker:
                 return
             except Exception:  # noqa: BLE001
                 # It may have been accepted without us hearing back.
-                position = self._position(symbol)
-                orders = self._open_orders_with_legs(symbol)
-                if position and self._covers(orders, position, stop_loss is not None, whole=True):
+                if self._covered(self._open_orders_with_legs(symbol), stop_loss is not None) >= qty:
                     return
                 if attempt == CLOSE_ATTEMPTS - 1:
                     raise

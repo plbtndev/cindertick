@@ -40,8 +40,8 @@ It runs in one Docker container, on a Proxmox LXC or VM.
   - Live signals for each symbol, showing *why* the bot did or didn't trade.
   - Positions, each with a close button, plus a **Close all & stop** panic button. It also cancels pending orders,
     and tells you about anything it could not close.
-  - A red warning if a position could not be closed *and* its stop-loss could not be put back, or if a closing order
-    ended without selling everything. Fractions of a share can't have a lasting stop at Alpaca, so they count as
+  - A red warning if a position could not be closed *and* its stop-loss could not be put back, or if closing it did
+    not finish. Fractions of a share can't have a lasting stop at Alpaca, so they count as
     unprotected too.
   - Orders, with cancel buttons.
   - An activity log.

@@ -229,12 +229,13 @@ class EnableBody(AccountBody):
 
 @app.post("/api/bot/enable", dependencies=[Authed])
 def enable_bot(body: EnableBody):
+    epoch = engine.stop_epoch  # before the slow part: a stop that comes later must win
     if body.enabled:
         err = engine.broker_error()
         if err:
             raise HTTPException(503, err)
         engine.confirm_account(body.account)
-    drained = engine.set_enabled(body.enabled)
+    drained = engine.set_enabled(body.enabled, epoch)
     store.log("system", "Auto-trading ENABLED" if body.enabled else "Auto-trading paused", level="warn" if body.enabled else "info")
     if not drained:
         store.log("system", "Paused, but one order was still being sent. Check your orders.", level="warn")

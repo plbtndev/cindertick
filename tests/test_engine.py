@@ -23,7 +23,7 @@ def candles(closes):
 
 
 def known(symbol, filled, status="filled"):
-    return {"id": "x", "symbol": symbol, "status": status, "filled_qty": filled}
+    return {"id": "x", "symbol": symbol, "status": status, "filled_qty": filled, "submitted_at": "2026-01-05T15:00:00Z"}
 
 
 class FakeBroker:
@@ -61,8 +61,8 @@ class FakeBroker:
     def stop_protected(self):
         return self.stops
 
-    def sold_since(self, symbol, ts):
-        return self.sold.get(symbol, 0)
+    def sold_from(self, buy):
+        return self.sold.get(buy["symbol"], 0)
 
     def unclosed(self):
         return self.idle
@@ -582,6 +582,11 @@ def test_close_all_leaves_shares_bought_by_the_user_since(make_engine, sold, hel
     b.sold["AAA"], b._positions = sold, [pos("AAA", held)]
     eng.settle()
     assert b.exited == [] and pending(store) == []
+    # our shares are still in there: the warning stays until that is dealt with
+    assert ("AAA" in eng.state["unprotected"]) == (held > 555)
+    b.stops = {"AAA"}
+    eng.settle()
+    assert eng.state["unprotected"] == {}
 
 
 def test_close_all_keeps_warnings_it_could_not_check(make_engine):
@@ -685,6 +690,56 @@ def test_close_that_ends_without_selling_is_flagged(make_engine):
     assert eng.state["unprotected"] == {} and not eng._unsettled()
 
 
+def test_interrupted_exit_is_picked_up_after_a_restart(make_engine):
+    b = FakeBroker({"AAA": FLAT}, positions=[pos("AAA")])
+    eng, store = make_engine(b)
+
+    def power_cut(symbol):  # after the stop was cancelled, before the sell was sent
+        raise KeyboardInterrupt
+
+    b.exit_position, b.idle = power_cut, {"AAA"}
+    with pytest.raises(KeyboardInterrupt):
+        eng.close_position("AAA")
+    eng2 = Engine(store, eng.cfg, broker_factory=lambda cfg: b)
+    assert eng2._unsettled()
+    eng2.settle()
+    eng2.settle()
+    assert "AAA" in eng2.state["unprotected"]
+
+
+@pytest.mark.parametrize("interrupted", [True, False])
+def test_close_all_that_cannot_be_confirmed_is_checked_later(make_engine, interrupted):
+    b = FakeBroker({"AAA": FLAT}, positions=[pos("AAA"), pos("ZZZ")])
+    eng, _ = make_engine(b)
+
+    def close_all():
+        if interrupted:
+            raise RuntimeError("down")
+        return {"submitted": [], "failed": {}, "unprotected": [], "unconfirmed": "timed out"}
+
+    b.close_all, b.idle, b.stops = close_all, {"AAA", "ZZZ"}, {"ZZZ"}
+    try:
+        eng.close_all()
+    except RuntimeError:
+        pass
+    eng.settle()
+    eng.settle()
+    assert list(eng.state["unprotected"]) == ["AAA"]  # ZZZ still has its stop
+
+
+def test_failed_exit_that_kept_its_protection_is_not_followed(make_engine):
+    b = FakeBroker({"AAA": FLAT}, positions=[pos("AAA")])
+    eng, _ = make_engine(b)
+
+    def fail(symbol):
+        raise ExitFailed("put back", unprotected=False)
+
+    b.exit_position = fail
+    with pytest.raises(ExitFailed):
+        eng.close_position("AAA")
+    assert not eng._unsettled()
+
+
 def test_accepted_close_keeps_an_earlier_warning_until_it_is_sold(make_engine):
     b = FakeBroker({"AAA": FLAT}, positions=[pos("AAA")])
     eng, _ = make_engine(b)
@@ -746,3 +801,65 @@ def test_crash_during_an_account_change_loses_nothing(make_engine):
     assert store.get_json("halt_day") == b.day and store.get_json("account_identity") == "paper:PA1"
     eng.verify_account(b.account())
     assert store.get_json("state:paper:PA1")["halt_day"] == b.day and store.get_json("halt_day") is None
+
+
+# ------------------------------------------------------- late requests and scans
+def test_a_stop_beats_an_enable_request_that_was_on_its_way(make_engine):
+    b = FakeBroker({"AAA": FLAT})
+    eng, store = make_engine(b)
+    eng.set_enabled(False)
+    account = b.account
+
+    def stopped_meanwhile():
+        b.account = account
+        eng.close_all()
+        return account()
+
+    b.account = stopped_meanwhile
+    with pytest.raises(Conflict, match="stopped in the meantime"):
+        eng.set_enabled(True)
+    assert store.bot_settings().enabled is False
+    epoch = eng.stop_epoch
+    eng.set_enabled(False)
+    with pytest.raises(Conflict):
+        eng.set_enabled(True, epoch)
+
+
+def test_scan_does_not_settle_orders(make_engine):
+    b, eng, store = partial(make_engine, age=120, max_positions=1)
+    eng.cycle(manual=True, dry_run=True)
+    assert b.protected == [] and pending(store) == ["AAA"]
+    eng.cycle()
+    assert len(b.protected) == 1
+
+
+def test_partial_fill_sold_and_replaced_by_the_user_is_left_alone(make_engine):
+    b, eng, store = partial(make_engine, age=120)
+    b.sold["AAA"], b._positions = 10, [pos("AAA", 50)]
+    eng.settle()
+    assert b.protected == [] and pending(store) == []
+
+
+def test_failed_lookups_do_not_hide_a_partial_fill(make_engine):
+    b, eng, store = partial(make_engine, age=5)
+    eng.settle()  # seen, but still fresh
+    assert eng.state["unprotected"] == {}
+    find, b.find_order = b.find_order, lambda cid: (_ for _ in ()).throw(RuntimeError("down"))
+    eng.settle()
+    assert eng.state["unprotected"] == {}
+    age_intents(store, 120)
+    eng.settle()
+    assert "10 shares of a partly filled buy have no stop-loss yet" in eng.state["unprotected"]["AAA"]
+    b.find_order, b.end_order = find, b.find_order
+    eng.settle()  # now the lookup inside the cancellation fails
+    assert "AAA" in eng.state["unprotected"] and pending(store) == ["AAA"]
+    assert len(store.events(kinds=["error"])) == 1
+
+
+def test_late_partial_buy_next_to_the_users_shares_is_protected(make_engine):
+    b, eng, store = partial(make_engine, age=120, stop_loss_pct=2, take_profit_pct=4)
+    eng.close_all()
+    b._positions = [pos("AAA", 15)]
+    eng.settle()
+    assert b.exited == [] and b.protected == [("AAA", 10, 9.36, 8.82)]
+    assert "10 shares" in eng.state["unprotected"]["AAA"] and pending(store) == []

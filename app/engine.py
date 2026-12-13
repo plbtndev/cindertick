@@ -28,6 +28,7 @@ SETTLE_SECONDS = 30
 PARTIAL_FILL_SECONDS = 60
 # What the bot remembers about one Alpaca account.
 ACCOUNT_KEYS = ("cooldowns", "pending_orders", "closing", "halt_day", "unprotected")
+EVERYTHING = "*"  # in "closing": every position, whatever it turns out to be
 # After this, a buy Alpaca doesn't know is shown to the user, who can look it up there.
 ASK_ABOUT_BUY_SECONDS = 120
 
@@ -66,6 +67,9 @@ class Engine:
         # Bumped on every stop. A cycle that started before the stop must not trade
         # after it, even if trading has been switched back on meanwhile.
         self._stop_epoch = 0
+        # Held while the switch is written, so an enable request that was on its way
+        # when the user stopped trading can't switch it back on.
+        self._switch_lock = threading.Lock()
         # "live:<number>" or "paper:<number>", once Alpaca has told us.
         self.account: Optional[str] = None
         self.drain_seconds = 30.0
@@ -145,12 +149,21 @@ class Engine:
         return await asyncio.to_thread(self.cycle, manual, dry_run)
 
     # ------------------------------------------------- switch and user actions
-    def set_enabled(self, enabled: bool) -> bool:
-        """False if trading was paused but an order is still being sent."""
+    @property
+    def stop_epoch(self) -> int:
+        return self._stop_epoch
+
+    def set_enabled(self, enabled: bool, epoch: Optional[int] = None) -> bool:
+        """False if trading was paused but an order is still being sent. `epoch` is
+        `stop_epoch` from when the user asked to enable: any stop since then wins."""
         if enabled:
+            epoch = self._stop_epoch if epoch is None else epoch
             if not self.verify_account(self.broker.account()):
                 raise Conflict("The Alpaca account has changed. Check it, then confirm again.")
-            self.store.update_bot_settings(enabled=True)
+            with self._switch_lock:
+                if epoch != self._stop_epoch:
+                    raise Conflict("Trading was stopped in the meantime. Switch it on again if you want to.")
+                self.store.update_bot_settings(enabled=True)
             return True
         self._disable()
         # From here no new order can start. Wait for one already being sent, so
@@ -161,8 +174,9 @@ class Engine:
         return True
 
     def _disable(self) -> None:
-        self.store.update_bot_settings(enabled=False)
-        self._stop_epoch += 1
+        with self._switch_lock:
+            self._stop_epoch += 1
+            self.store.update_bot_settings(enabled=False)
 
     def close_position(self, symbol: str) -> dict:
         b = self.broker
@@ -185,11 +199,16 @@ class Engine:
             # Buys we are still following must end up flat too, however late they fill.
             for client_id, intent in self._intents().items():
                 self._save_intent(client_id, {**intent, "flatten": True})
+            # Written down first: if we are interrupted after the stop-losses are gone,
+            # the next check looks at everything that is still held.
+            self._track_close(EVERYTHING)
             result = b.close_all()
             bad = {s: result["failed"][s] for s in result["unprotected"]}
             self._set_unprotected({**self.state["unprotected"], **bad})
             for symbol in result["submitted"]:
                 self._track_close(symbol)
+            if not result["unconfirmed"]:
+                self._untrack_close(EVERYTHING)
             for intent in self._intents().values():
                 if not intent.get("accepted"):
                     result["failed"].setdefault(
@@ -200,19 +219,25 @@ class Engine:
             return result
 
     def _exit(self, b: Any, symbol: str) -> dict:
+        # Followed from before its stop-loss is cancelled (so also if we are interrupted)
+        # until it is sold. An accepted closing order isn't a sale yet.
+        self._track_close(symbol)
         try:
             order = b.exit_position(symbol)
         except ExitFailed as e:
+            self._untrack_close(symbol)  # it was put back, or the warning below says otherwise
             if e.unprotected:
                 self._set_unprotected({**self.state["unprotected"], symbol: str(e)})
             raise
-        # Accepted isn't sold yet, and the stop-loss is gone: follow it (_check_closes).
-        if order.get("status") != "no_position":
-            self._track_close(symbol)
+        if order.get("status") == "no_position":
+            self._untrack_close(symbol)
         return order
 
     def _track_close(self, symbol: str) -> None:
         self.store.set_json("closing", {**self._closing(), symbol: 0})
+
+    def _untrack_close(self, symbol: str) -> None:
+        self.store.set_json("closing", {s: n for s, n in self._closing().items() if s != symbol})
 
     def _closing(self) -> dict[str, int]:
         """symbol -> how many checks in a row found it held without a closing order."""
@@ -225,6 +250,8 @@ class Engine:
             if not closing:
                 return
             held = {p["symbol"] for p in b.positions()}
+            if closing.pop(EVERYTHING, None) is not None:
+                closing = {**dict.fromkeys(held, 0), **closing}
             idle = b.unclosed()
             safe = b.stop_protected() if idle else set()
             for symbol, misses in list(closing.items()):
@@ -236,7 +263,7 @@ class Engine:
                     closing[symbol] = 1  # the position list may just be behind: look again
                 else:
                     del closing[symbol]
-                    message = f"{symbol}: its closing order ended without selling everything, and it has no stop-loss."
+                    message = f"{symbol}: closing it did not finish, and it has no stop-loss for all its shares."
                     self._set_unprotected({**self.state["unprotected"], symbol: message})
                     self.store.log("error", message, level="error", symbol=symbol)
             self.store.set_json("closing", closing)
@@ -371,16 +398,34 @@ class Engine:
                     if self._settle_one(b, client_id, intent) == "unfilled":
                         reserved.pop()
                 except ExitFailed as e:
-                    if e.unprotected:
-                        self._set_unprotected({**self.state["unprotected"], intent["symbol"]: str(e)})
-                    if intent.get("logged") != str(e):  # retried often: log it once
-                        self.store.log("error", str(e), level="error", symbol=intent["symbol"])
-                        current = self._intents().get(client_id)
-                        if current:
-                            self._save_intent(client_id, {**current, "logged": str(e)})
+                    self._flag_intent(client_id, str(e), e.unprotected)
                 except Exception as e:  # noqa: BLE001
                     log.warning("order %s not settled yet: %s", client_id, e)
+                    now = self._intents().get(client_id) or {}
+                    if now.get("partial") and now["sl"] is not None and self._is_stuck(now):
+                        self._flag_intent(client_id, self._no_stop_yet(now), True)
         return reserved
+
+    def _flag_intent(self, client_id: str, message: str, unprotected: bool) -> None:
+        intent = self._intents().get(client_id)
+        if intent is None:
+            return
+        if unprotected:
+            self._set_unprotected({**self.state["unprotected"], intent["symbol"]: message})
+        if intent.get("logged") != message:  # retried often: log it once
+            self.store.log("error", message, level="error", symbol=intent["symbol"])
+            self._save_intent(client_id, {**intent, "logged": message})
+
+    @staticmethod
+    def _is_stuck(intent: dict) -> bool:
+        return time.time() - intent["ts"] > PARTIAL_FILL_SECONDS
+
+    @staticmethod
+    def _no_stop_yet(intent: dict) -> str:
+        return (
+            f"{intent['symbol']}: {intent['partial']:g} shares of a partly filled buy have no stop-loss yet. "
+            "The bot keeps trying."
+        )
 
     def _settle_one(self, b: Any, client_id: str, intent: dict) -> str:
         """Returns "open", "filled" or "unfilled". The intent is dropped unless open."""
@@ -394,42 +439,53 @@ class Engine:
             self._set_cooldown(sym, intent["ts"])
             self.store.log("trade", f"BUY {sym} x{intent['qty']} confirmed by Alpaca", symbol=sym, data=order)
 
-        filled = order["filled_qty"] or 0
-        stuck = filled and time.time() - intent["ts"] > PARTIAL_FILL_SECONDS
+        def note_partial() -> float:
+            """Remember a partial fill, so that a later failed lookup can't hide it."""
+            nonlocal intent
+            filled = order["filled_qty"] or 0
+            partial = filled if 0 < filled < intent["qty"] else None
+            if partial != intent.get("partial"):
+                intent = {**intent, "partial": partial}
+                self._save_intent(client_id, intent)
+            return filled
+
+        filled = note_partial()
+        stuck = filled and self._is_stuck(intent)
         if order["status"] not in ENDED and (intent.get("flatten") or stuck):
             order = b.end_order(client_id) or order
-            filled = order["filled_qty"] or 0
+            filled = note_partial()
         if order["status"] not in ENDED:
-            if stuck and intent["sl"] is not None:
-                raise ExitFailed(
-                    f"{sym}: {filled:g} shares of a partly filled buy have no stop-loss yet. "
-                    "Waiting for Alpaca to cancel the rest.",
-                    unprotected=True,
-                )
+            if stuck and intent["partial"] and intent["sl"] is not None:
+                raise ExitFailed(self._no_stop_yet(intent), unprotected=True)
             return "open"
+        flatten, left = intent.get("flatten"), 0.0
         if filled:
             position = next((p for p in b.positions() if p["symbol"] == sym), None)
             # Of these shares, how many are still held? They may be sold already, or the
-            # position list may not show them yet.
-            left = filled - b.sold_since(sym, intent["ts"]) if position is None or intent.get("flatten") else filled
+            # position list may not show them yet. Completely filled and held: nothing to do.
+            left = filled if position and not flatten and filled >= intent["qty"] else filled - b.sold_from(order)
             if position is None and left > 0 and self._trading_day(b.clock()) == intent["day"]:
                 return "open"
             if position is None or left <= 0:
                 self._save_intent(client_id, None)
                 return "filled"
         # From here on, if something fails the intent stays and the next pass tries again.
-        if filled and intent.get("flatten"):
-            if position["qty"] > left:  # bought by the user since: not ours to sell
-                self.store.log(
-                    "error",
-                    f"CLOSE ALL: {left:g} {sym} from a late buy were not sold, because you hold more than that now",
-                    level="error",
-                    symbol=sym,
+        if filled and flatten:
+            if position["qty"] > left:
+                # You hold more than the late buy, so closing the position would sell shares
+                # that aren't ours to sell. Protect ours and leave the rest to the user.
+                if filled < intent["qty"] and not b.protect(sym, left, intent["tp"], intent["sl"]):
+                    return "open"
+                self._flag_intent(
+                    client_id,
+                    f"{sym}: {left:g} shares from a buy that arrived after Close all were not sold, because you hold "
+                    "more than that now. Sell them yourself, or give the whole position a stop-loss.",
+                    True,
                 )
             else:
                 self._exit(b, sym)  # finishes "close all"
         elif 0 < filled < intent["qty"]:
-            if not b.protect(sym, filled, intent["tp"], intent["sl"]):
+            if not b.protect(sym, left, intent["tp"], intent["sl"]):
                 return "open"
             self.store.log(
                 "trade",
@@ -510,7 +566,8 @@ class Engine:
         blocked = acct["trading_blocked"] or acct["account_blocked"]
         halted = self._is_halted(acct, s, clock)
         self.state["halted"] = halted
-        reserved = self._reconcile(b)
+        # Settling can cancel, protect or sell. A scan only looks; the loop does the rest.
+        reserved = list(self._intents().values()) if dry_run else self._reconcile(b)
 
         may_trade = market_open and not dry_run and not blocked
         entries_allowed = may_trade and not halted

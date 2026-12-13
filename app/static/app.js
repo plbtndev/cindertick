@@ -13,6 +13,7 @@ const state = {
   catalog: null,
   timer: null,
   status: null,
+  account: null, // the last one we saw: /status has none while Alpaca can't be reached
 };
 
 // ------------------------------------------------------------------ utils
@@ -167,10 +168,11 @@ const MODES = {
 };
 async function loadStatus() {
   const s = await api("/status");
-  if (state.status?.account && s.account && s.account !== state.status.account) {
+  if (state.account && s.account && s.account !== state.account) {
     location.reload(); // another account: nothing on this page is right any more
     throw new Error("The Alpaca account has changed");
   }
+  state.account = s.account || state.account;
   state.status = s;
 
   const known = Object.hasOwn(MODES, s.mode);

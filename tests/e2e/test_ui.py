@@ -181,6 +181,26 @@ def test_page_reloads_when_the_account_changes(logged_in: Page):
     page.wait_for_function("!window.oldPage")
 
 
+def test_page_remembers_the_account_while_alpaca_is_down(logged_in: Page):
+    page = logged_in
+    page.evaluate("window.oldPage = true")
+    answer = {"account": None}
+    page.route("**/api/status", lambda r: r.fulfill(json={**r.fetch().json(), **answer}))
+    tab(page, "Positions")
+    page.locator("#positions [data-close]").first.click()  # no account, no action
+    expect(page.locator(".toast.err")).to_contain_text("Can't reach your Alpaca account")
+    answer["account"] = "paper:PA3XDEMO"  # the same one again: carry on
+    page.locator("#positions [data-close]").first.click()
+    page.locator("#confirm").get_by_role("button", name="Cancel").click()
+    assert page.evaluate("window.oldPage") is True
+    answer["account"] = None
+    tab(page, "Orders")
+    page.wait_for_timeout(300)
+    answer["account"] = "live:OTHER"
+    tab(page, "Positions")
+    page.wait_for_function("!window.oldPage")
+
+
 def test_unknown_buy_can_be_released_after_confirming(logged_in: Page):
     page = logged_in
     patch_json(page, "/status", lambda s: s.update(unknown_buys=[{"id": "bot-AAA-1", "symbol": "AAA", "qty": 3}]))

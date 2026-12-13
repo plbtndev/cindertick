@@ -38,7 +38,8 @@ class FakeBroker:
         self.day = "2026-01-05"
         self.known_orders = {}  # client_order_id -> order, for find_order
         self.protected, self.stops = [], set()
-        self.sold, self.idle = {}, set()
+        # idle: no order closes all of it; selling: an order sells what the stop doesn't cover
+        self.sold, self.idle, self.selling = {}, set(), set()
         self.blocked = {}
 
     def clock(self):
@@ -66,6 +67,9 @@ class FakeBroker:
 
     def unclosed(self):
         return self.idle
+
+    def exposed(self):
+        return self.idle - self.stops - self.selling
 
     def close_all(self):
         done = [p["symbol"] for p in self._positions]
@@ -570,7 +574,7 @@ def test_close_all_undoes_a_buy_that_arrives_later(make_engine):
     b.known_orders[ids[0]] = known("AAA", 555)
     eng.settle()  # trading is paused, the bot still finishes the job
     assert b.exited == [] and pending(store) == ["AAA"]  # not in the position list yet
-    b._positions = [pos("AAA", 555)]
+    b._positions, b.idle = [pos("AAA", 555)], {"AAA"}
     eng.settle()
     assert b.exited == ["AAA"] and pending(store) == []
 
@@ -583,7 +587,7 @@ def test_close_all_leaves_shares_bought_by_the_user_since(make_engine, sold, hel
     eng.cycle()
     eng.close_all()
     b.known_orders[ids[0]] = known("AAA", 555)
-    b.sold["AAA"], b._positions = sold, [pos("AAA", held)]
+    b.sold["AAA"], b._positions, b.idle = sold, [pos("AAA", held)], {"AAA"}
     eng.settle()
     assert b.exited == [] and pending(store) == []
     # our shares are still in there: the warning stays until that is dealt with
@@ -784,6 +788,75 @@ def test_close_all_is_followed_too(make_engine):
     assert "AAA" in eng.state["unprotected"]
 
 
+def test_stop_that_relies_on_a_waiting_sale_is_followed(make_engine):
+    b = FakeBroker({"AAA": FLAT}, positions=[pos("AAA")])
+    eng, _ = make_engine(b)
+
+    def fail(symbol):
+        raise ExitFailed("put back for five, five are being sold", unprotected=False, selling=True)
+
+    b.exit_position, b.idle, b.selling = fail, {"AAA"}, {"AAA"}
+    with pytest.raises(ExitFailed):
+        eng.close_position("AAA")
+    for _ in range(3):
+        eng.settle()
+    assert eng.state["unprotected"] == {} and eng._unsettled()
+    b.selling = set()  # that sale expired
+    eng.settle()
+    eng.settle()
+    assert "AAA" in eng.state["unprotected"]
+
+
+def test_closing_a_position_also_sells_what_its_buy_still_delivers(make_engine):
+    b, eng, store = partial(make_engine, age=5)
+    eng._save_intent("other", {"symbol": "BBB", "qty": 1, "cost": 1, "ts": time.time(), "tp": None, "sl": None})
+    eng.close_position("AAA")
+    assert [i.get("flatten") for i in store.get_json("pending_orders").values()] == [True, None]
+    b.sold["AAA"], b._positions, b.idle = 4, [pos("AAA", 6)], {"AAA"}  # six came too late for the sale
+    eng.settle()
+    assert b.exited == ["AAA", "AAA"] and b.protected == [] and pending(store) == ["BBB"]
+
+
+def test_late_buy_is_followed_until_every_share_is_sold(make_engine):
+    b, eng, store = partial(make_engine, age=5)
+    eng.close_all()
+    b._positions, b.idle = [pos("AAA", 4)], {"AAA"}
+    eng.settle()
+    assert b.exited == ["AAA"] and pending(store) == ["AAA"]
+    b.sold["AAA"], b._positions = 4, [pos("AAA", 6)]
+    eng.settle()
+    assert b.exited == ["AAA", "AAA"] and pending(store) == []
+
+
+def test_late_buy_is_left_to_a_sale_that_covers_everything(make_engine):
+    b, eng, store = partial(make_engine, age=5)
+    eng.close_position("AAA")
+    b._positions = [pos("AAA", 15)]  # yours too, and an order for all 15 is waiting
+    eng.settle()
+    assert b.exited == ["AAA"] and eng.state["unprotected"] == {}
+    assert pending(store) == [] and eng._unsettled()
+
+
+def test_trading_cannot_be_enabled_while_close_all_runs(make_engine):
+    b = FakeBroker({"AAA": FLAT}, positions=[pos("AAA")])
+    eng, store = make_engine(b)
+    close, refused = b.close_all, []
+
+    def enable_from_another_phone():
+        with pytest.raises(Conflict):
+            eng.set_enabled(True)
+        refused.append(True)
+        return close()
+
+    b.close_all = enable_from_another_phone
+    eng.close_all()
+    assert refused and store.bot_settings().enabled is False
+    b.close_all = lambda: (_ for _ in ()).throw(RuntimeError("down"))
+    with pytest.raises(RuntimeError):
+        eng.close_all()
+    assert eng.set_enabled(True) is True  # possible again, also after a failure
+
+
 # ------------------------------------------------------- account changes
 def test_new_account_never_touches_the_old_ones_state(make_engine):
     b = FakeBroker({"AAA": FLAT}, positions=[pos("AAA")])
@@ -887,14 +960,24 @@ def test_partial_fill_is_followed_until_all_its_shares_show_up(make_engine):
     assert len(b.protected) == 2 and pending(store) == []
 
 
-def test_partial_fill_with_fewer_shares_is_not_followed_forever(make_engine, monkeypatch):
+def test_only_the_user_can_give_up_on_missing_shares(make_engine):
     b, eng, store = partial(make_engine, age=120)
-    b._positions = [pos("AAA", 4)]  # you sold some while it was still buying
+    b._positions = [pos("AAA", 4)]  # late, or you sold some while it was still buying
     eng.settle()
-    now = time.time()
-    monkeypatch.setattr(time, "time", lambda: now + 61)
+    assert eng.unknown_buys() == []
+    age_intents(store, 86400)
     eng.settle()
-    assert pending(store) == []
+    assert pending(store) == ["AAA"]
+    cid = eng.unknown_buys()[0]["id"]  # the user is asked
+    b._positions = [pos("AAA", 10)]
+    with pytest.raises(Conflict):
+        eng.release_buy(cid)
+    b._positions, b.idle = [pos("AAA", 4)], {"AAA"}
+    eng.release_buy(cid)
+    assert pending(store) == [] and eng._unsettled()  # the four must still have a stop
+    eng.settle()
+    eng.settle()
+    assert "AAA" in eng.state["unprotected"]
 
 
 def test_failed_lookups_do_not_hide_a_partial_fill(make_engine):
@@ -916,7 +999,7 @@ def test_failed_lookups_do_not_hide_a_partial_fill(make_engine):
 def test_late_partial_buy_next_to_the_users_shares_is_protected(make_engine):
     b, eng, store = partial(make_engine, age=120, stop_loss_pct=2, take_profit_pct=4)
     eng.close_all()
-    b._positions = [pos("AAA", 15)]
+    b._positions, b.idle = [pos("AAA", 15)], {"AAA"}
     eng.settle()
     assert b.exited == [] and b.protected == [("AAA", 10, 9.36, 8.82)]
     assert "10 shares" in eng.state["unprotected"]["AAA"] and pending(store) == []
@@ -932,7 +1015,7 @@ def test_fill_stays_reserved_on_later_days(make_engine):
     assert [x[0] for x in b.bought] == ["AAA"] and pending(store) == ["AAA"]
     age_intents(store, 300)
     cid = eng.unknown_buys()[0]["id"]  # by now the user is asked
-    b._positions = [pos("AAA")]
+    b._positions = [pos("AAA", b.bought[0][1])]
     with pytest.raises(Conflict):
         eng.release_buy(cid)
     b._positions = []

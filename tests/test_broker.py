@@ -190,7 +190,7 @@ def test_failed_exit_puts_the_protection_back(b):
     b.trading.close_results = [api_error(403)]
     with pytest.raises(ExitFailed) as e:
         b.exit_position("AAA")
-    assert e.value.unprotected is False
+    assert e.value.unprotected is False and e.value.selling is False
     req = b.trading.submitted[0]
     assert req.order_class.value == "oco" and req.qty == 10 and req.side.value == "sell"
     assert req.take_profit.limit_price == 12 and req.stop_loss.stop_price == 9
@@ -336,7 +336,45 @@ def test_partial_market_sell_is_not_a_complete_close(b, submit_fails):
     with pytest.raises(ExitFailed) as e:
         b.exit_position("AAA")
     assert e.value.unprotected is submit_fails
+    assert submit_fails or e.value.selling is True  # the stop doesn't cover those yet
     assert {r.qty for r in b.trading.submitted} == {5}  # the other five, never more than is held
+
+
+@pytest.mark.parametrize(
+    "sell, stop, exposed", [("10", None, False), ("5", "5", False), ("5", None, True), (None, "5", True), (None, None, True)]
+)
+def test_exposed_shares_are_neither_being_sold_nor_covered(b, sell, stop, exposed):
+    b.trading.open = [order(id="m", type="market", qty=sell)] if sell else []
+    b.trading.open += [order(id="s", type="stop", stop_price="9", qty=stop)] if stop else []
+    assert b.exposed() == ({"AAA"} if exposed else set())
+
+
+def test_exit_waits_for_a_pending_buy_before_it_touches_the_stop(b):
+    t, log = b.trading, []
+    t.open = [order(id="buy", side="buy", type="market", qty="5"), *BRACKET]
+    get_orders, cancel, close = t.get_orders, t.cancel_order_by_id, t.close_position
+
+    def slow_cancel(oid):
+        log.append(oid)
+        if oid == "buy":
+            t.open[0].status = "pending_cancel"
+        else:
+            cancel(oid)
+
+    def slow_get(filter):
+        out = get_orders(filter)
+        if log == ["buy"]:
+            log.append("still there")
+        elif log == ["buy", "still there"]:
+            log.append("gone")
+            t.open, t.held = list(BRACKET), [position("AAA", "12")]  # two more shares got in
+            out = t.open
+        return out
+
+    t.cancel_order_by_id, t.get_orders = slow_cancel, slow_get
+    t.close_position = lambda s: log.append("sell") or close(s)
+    assert b.exit_position("AAA")["qty"] == 12
+    assert log[:3] == ["buy", "still there", "gone"] and sorted(log[3:5]) == ["sl", "tp"] and log[5] == "sell"
 
 
 def test_exit_does_not_cancel_a_close_that_is_already_waiting(b):

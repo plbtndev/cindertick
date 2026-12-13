@@ -206,7 +206,7 @@ async function loadStatus() {
   $("#unknown-buys").hidden = !lost.length;
   $("#unknown-buys").innerHTML = lost
     .map(
-      (o) => `<p>The bot lost track of a buy of ${esc(qty(o.qty))} ${esc(o.symbol)}: Alpaca doesn't show the order or its shares. It won't buy ${esc(o.symbol)} until this is clear. Look at your orders and positions in Alpaca.</p>
+      (o) => `<p>The bot lost track of a buy of ${esc(qty(o.qty))} ${esc(o.symbol)}: Alpaca doesn't show the order, or not all of its shares. It won't buy ${esc(o.symbol)} until this is clear. Look at your orders and positions in Alpaca.</p>
         <button class="btn btn-ghost btn-sm" data-release="${esc(o.id)}">It isn't at Alpaca</button>`
     )
     .join("");
@@ -249,7 +249,7 @@ $("#unknown-buys").addEventListener("click", async (e) => {
   if (!id) return;
   try {
     const { account } = await freshStatus();
-    if (!(await confirmSheet("Not at Alpaca?", "Only confirm if you looked in Alpaca and neither this order nor its shares are there. The bot may then buy this symbol again.", "It isn't there"))) return;
+    if (!(await confirmSheet("Not at Alpaca?", "Only confirm if you looked in Alpaca and this order, or the shares that are missing, aren't there. The bot may then buy this symbol again.", "It isn't there"))) return;
     await api(`/orders/unknown/${encodeURIComponent(id)}/release`, { method: "POST", body: { account } });
     toast("Released");
   } catch (err) {

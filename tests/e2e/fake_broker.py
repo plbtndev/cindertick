@@ -98,6 +98,9 @@ class FakeBroker:
     def unclosed(self):
         return set()
 
+    def exposed(self):
+        return set()
+
     # writes
     def buy(self, symbol, qty, take_profit, stop_loss, client_order_id=None):
         self.calls.append(("buy", symbol, qty))

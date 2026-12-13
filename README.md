@@ -18,8 +18,8 @@ It runs in one Docker container, on a Proxmox LXC or VM.
     for the shares it got. Alpaca would otherwise leave them without a stop until the whole order fills.
     It can only do that once Alpaca confirms the cancellation. Until then those shares have no stop: the app shows a red
     warning and the bot retries every 30 seconds. If the warning stays, check the order in Alpaca.
-  - If the bot loses track of a buy (Alpaca shows neither the order nor its shares), it doesn't buy that symbol again
-    until you have checked in Alpaca that it isn't there. The app shows a button for that.
+  - If the bot loses track of a buy (Alpaca doesn't show the order, or not all of its shares), it doesn't buy that
+    symbol again until you have checked in Alpaca that it isn't there. The app shows a button for that.
   - No trade in the last 15 minutes on your data feed means no current price, so the bot skips that buy.
   - **Sell signal**, position held: it cancels that symbol's bracket legs and sells the position.
 - **Strategies** (you choose one and tune it from the app):

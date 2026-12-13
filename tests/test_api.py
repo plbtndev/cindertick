@@ -93,6 +93,9 @@ class StubBroker:
     def unclosed(self):
         return set()
 
+    def exposed(self):
+        return set()
+
     def stop_protected(self):
         return set()
 

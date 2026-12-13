@@ -58,11 +58,13 @@ class OrderUncertain(RuntimeError):
 
 class ExitFailed(RuntimeError):
     """A position could not be closed. `unprotected` is True when its stop-loss
-    and take-profit could not be confirmed either."""
+    and take-profit could not be confirmed either. `selling` is True when its stop
+    covers only a part, because an order is still selling the rest."""
 
-    def __init__(self, message: str, unprotected: bool):
+    def __init__(self, message: str, unprotected: bool, selling: bool = False):
         super().__init__(message)
         self.unprotected = unprotected
+        self.selling = selling
 
 
 class _TimeoutAdapter(HTTPAdapter):
@@ -312,11 +314,11 @@ class Broker:
         closing = [o for o in orders if position and self._closes(o, position)]
         if position and closing and self._remaining(closing) >= abs(position["qty"] or 0):
             return closing[0]  # already being closed: don't cancel that and start over
-        for o in orders:
-            try:
-                self.trading.cancel_order_by_id(o["id"])
-            except Exception:  # noqa: BLE001
-                pass  # already filled/cancelled, or the close below will fail and recover
+        buys = [o for o in orders if o["side"] == "buy"]
+        self._cancel(buys)
+        if buys:
+            self._wait_for_buys(symbol)  # while the stop-loss is still in place
+        self._cancel([o for o in orders if o not in buys])
         return self._close_or_protect(symbol, orders)
 
     def close_all(self) -> dict:
@@ -340,6 +342,7 @@ class Broker:
             self.trading.cancel_orders()
         except Exception:  # noqa: BLE001
             pass  # whatever is left is reported below
+        self._wait_for_buys()
         try:
             for r in self.trading.close_all_positions(cancel_orders=True) or []:
                 if r.symbol and r.status is not None and 200 <= r.status < 300:
@@ -465,11 +468,40 @@ class Broker:
             if str(o.id) in own or (ended and o.submitted_at and o.submitted_at > ended)
         )
 
+    def exposed(self) -> set[str]:
+        """Held symbols with shares that are neither being sold nor covered by a stop."""
+        orders = self._open_orders_with_legs()
+        out = set()
+        for p in self.positions():
+            own = [o for o in orders if o["symbol"] == p["symbol"]]
+            selling = self._remaining([o for o in own if self._closes(o, p)])
+            if selling + self._covered(own, need_stop=True) < abs(p["qty"] or 0):
+                out.add(p["symbol"])
+        return out
+
     def unclosed(self) -> set[str]:
         """Held symbols without a working order that closes all of their shares."""
         return {p["symbol"] for p in self._not_closing()}
 
     # ----------------------------------------------------- exit and recovery
+    def _cancel(self, orders: list[dict]) -> None:
+        for o in orders:
+            try:
+                self.trading.cancel_order_by_id(o["id"])
+            except Exception:  # noqa: BLE001
+                pass  # already filled/cancelled, or the close that follows will fail and recover
+
+    def _wait_for_buys(self, symbol: Optional[str] = None) -> None:
+        """Give cancelled buys a moment to end, so that a sale placed after this includes
+        their last share. Never blocks the sale: late shares are dealt with afterwards."""
+        try:
+            for _ in range(CLOSE_ATTEMPTS):
+                if not any(o["side"] == "buy" for o in self._open_orders_with_legs(symbol)):
+                    return
+                time.sleep(CLOSE_RETRY_SECONDS)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _open_orders_with_legs(self, symbol: Optional[str] = None) -> list[dict]:
         """Open orders including nested legs: a bracket's stop-loss waits in the
         "held" state under its take-profit and may not be listed on its own."""
@@ -579,10 +611,13 @@ class Broker:
         if position["side"] == "short" or (not stops and not limits):
             raise ExitFailed(f"Could not close {symbol}: {cause}. It has no stop-loss or take-profit.", unprotected=True)
         fraction = (position["qty"] or 0) % 1
+        selling = bool(closing and stops)
         rest = f" {fraction:g} share is not covered: exits only work for whole shares." if fraction else ""
         if self._covers(exits, position, need_stop=bool(stops), whole=True):
             raise ExitFailed(
-                f"Could not close {symbol}: {cause}. Its protection is still in place.{rest}", unprotected=bool(rest)
+                f"Could not close {symbol}: {cause}. Its protection is still in place.{rest}",
+                unprotected=bool(rest),
+                selling=selling,
             )
         for o in exits:  # leftovers that don't cover the position hold the shares we need
             if o["side"] == "sell":
@@ -592,7 +627,9 @@ class Broker:
             symbol, int(position["qty"] or 0), min(limits) if limits else None, max(stops) if stops else None
         )
         raise ExitFailed(
-            f"Could not close {symbol}: {cause}. Its stop-loss/take-profit was put back.{rest}", unprotected=bool(rest)
+            f"Could not close {symbol}: {cause}. Its stop-loss/take-profit was put back.{rest}",
+            unprotected=bool(rest),
+            selling=selling,
         )
 
     def _place_exits(

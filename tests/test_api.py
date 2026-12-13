@@ -67,21 +67,42 @@ def test_settings_roundtrip(client):
 
 def test_enable_refused_without_broker(client):
     login(client)
-    r = client.post("/api/bot/enable", json={"enabled": True, "mode": "paper"}, headers=H)
+    r = client.post("/api/bot/enable", json={"enabled": True, "account": "paper:PA1"}, headers=H)
     assert r.status_code == 503
 
 
 # ---------------------------------------------------------- trading endpoints
+ON = {"enabled": True, "account": "paper:PA1"}
+
+
 class StubBroker:
     def __init__(self):
         self.exit_error = None
+        self.number = "PA1"
+        self.closed = []
+
+    def clock(self):
+        return {"is_open": True, "timestamp": "2026-01-05T10:00:00-05:00"}
 
     def account(self):
-        return {"account_number": "PA1", "equity": 1.0, "last_equity": 1.0}
+        return {"account_number": self.number, "equity": 1.0, "last_equity": 1.0}
+
+    def positions(self):
+        return [{"symbol": "AAA", "side": "long", "qty": 1}]
+
+    def unclosed(self):
+        return set()
+
+    def stop_protected(self):
+        return set()
+
+    def find_order(self, client_order_id):
+        return None
 
     def exit_position(self, symbol):
         if self.exit_error:
             raise self.exit_error
+        self.closed.append(symbol)
         return {"id": "x", "symbol": symbol}
 
     def close_all(self):
@@ -103,16 +124,16 @@ def test_run_is_a_dry_run_unless_asked(trading):
     seen = []
     main.engine.cycle = lambda manual, dry_run: seen.append((manual, dry_run)) or {}
     client.post("/api/bot/run", json={}, headers=H)
-    client.post("/api/bot/run", json={"dry_run": False, "mode": "paper"}, headers=H)
-    for mode in ({}, {"mode": "live"}):  # not confirmed for this account
-        assert client.post("/api/bot/run", json={"dry_run": False, **mode}, headers=H).status_code == 409
+    client.post("/api/bot/run", json={"dry_run": False, "account": "paper:PA1"}, headers=H)
+    for seen_account in ({}, {"account": "live:PA1"}):  # not confirmed for this account
+        assert client.post("/api/bot/run", json={"dry_run": False, **seen_account}, headers=H).status_code == 409
     assert seen == [(True, True), (True, False)]
 
 
 def test_close_all_pauses_and_reports_failures(trading):
     client, main, _ = trading
-    assert client.post("/api/bot/enable", json={"enabled": True, "mode": "paper"}, headers=H).json()["enabled"]
-    r = client.post("/api/positions/close-all", headers=H)
+    assert client.post("/api/bot/enable", json=ON, headers=H).json()["enabled"]
+    r = client.post("/api/positions/close-all", json={"account": "paper:PA1"}, headers=H)
     assert r.json()["failed"] == {"AAA": "halted"}
     assert main.store.bot_settings().enabled is False
     assert main.engine.state["unprotected"] == {"AAA": "halted"}
@@ -122,9 +143,9 @@ def test_close_all_pauses_and_reports_failures(trading):
 
 def test_close_all_pauses_even_if_alpaca_is_down(trading):
     client, main, stub = trading
-    client.post("/api/bot/enable", json={"enabled": True, "mode": "paper"}, headers=H)
+    client.post("/api/bot/enable", json=ON, headers=H)
     stub.close_all = lambda: (_ for _ in ()).throw(RuntimeError("down"))
-    r = client.post("/api/positions/close-all", headers=H)
+    r = client.post("/api/positions/close-all", json={"account": "paper:PA1"}, headers=H)
     assert r.status_code == 502 and "could not be confirmed" in r.json()["detail"]
     assert main.store.bot_settings().enabled is False
 
@@ -134,7 +155,7 @@ def test_failed_close_is_reported(trading):
 
     client, _, stub = trading
     stub.exit_error = ExitFailed("AAA has no stop", unprotected=True)
-    r = client.post("/api/positions/aaa/close", headers=H)
+    r = client.post("/api/positions/aaa/close", json={"account": "paper:PA1"}, headers=H)
     assert r.status_code == 502 and r.json()["detail"] == "AAA has no stop"
 
 
@@ -173,19 +194,51 @@ def test_login_limit_is_per_address():
     assert len(a._failures) == auth_mod.MAX_SOURCES
 
 
-@pytest.mark.parametrize("mode", [None, "paper"])
-def test_paper_confirmation_cannot_enable_a_live_account(trading, monkeypatch, mode):
-    client, main, _ = trading
+@pytest.mark.parametrize("seen", [None, "paper:PA1", "live:OTHER"])
+def test_actions_need_the_account_the_user_saw(trading, monkeypatch, seen):
+    client, main, stub = trading
+    # the server came back with live keys while the dialog was open
     monkeypatch.setattr(type(main.cfg), "live", property(lambda self: True))
-    r = client.post("/api/bot/enable", json={"enabled": True, "mode": mode}, headers=H)
+    stub.close_all = lambda: stub.closed.append("all")
+    r = client.post("/api/bot/enable", json={"enabled": True, "account": seen}, headers=H)
     assert r.status_code == 409 and "LIVE" in r.json()["detail"]
-    assert main.store.bot_settings().enabled is False
-    assert client.post("/api/bot/enable", json={"enabled": True, "mode": "live"}, headers=H).status_code == 200
+    for path in ("/api/positions/AAA/close", "/api/positions/close-all", "/api/orders/unknown/x/release"):
+        assert client.post(path, json={"account": seen}, headers=H).status_code == 409
+    assert stub.closed == [] and main.store.bot_settings().enabled is False
+    assert client.get("/api/status").json()["account"] == "live:PA1"
+    ok = {"enabled": True, "account": "live:PA1"}
+    assert client.post("/api/bot/enable", json=ok, headers=H).status_code == 200
+
+
+def test_release_needs_a_buy_alpaca_does_not_know(trading):
+    client, main, stub = trading
+    body = {"account": "paper:PA1"}
+    path = "/api/orders/unknown/c1/release"
+    assert client.post(path, json=body, headers=H).status_code == 409  # no such buy
+    main.store.set_json("pending_orders", {"c1": {"symbol": "AAA", "qty": 3, "cost": 9, "ts": 1.0}})
+    assert client.get("/api/status").json()["unknown_buys"] == [{"id": "c1", "symbol": "AAA", "qty": 3}]
+    stub.find_order = lambda cid: {"id": "x"}
+    assert client.post(path, json=body, headers=H).status_code == 409  # it arrived after all
+    stub.find_order = lambda cid: None
+    assert client.post(path, json=body, headers=H).status_code == 200
+    assert main.store.get_json("pending_orders") == {}
+
+
+def test_set_many_is_all_or_nothing(tmp_path):
+    from app.store import Store
+
+    store = Store(tmp_path / "m.db")
+    store.set_json("a", 1)
+    with pytest.raises(Exception):
+        store._write([("a", "2"), ("b", None)])  # the second row is invalid
+    assert store.get_json("a") == 1
+    store.set_many({"a": 3, "b": None})
+    assert Store(tmp_path / "m.db").get_json("a") == 3
 
 
 def test_pause_says_when_an_order_is_still_being_sent(trading):
     client, main, _ = trading
-    client.post("/api/bot/enable", json={"enabled": True, "mode": "paper"}, headers=H)
+    client.post("/api/bot/enable", json=ON, headers=H)
     main.engine.drain_seconds = 0.05
     with main.engine._trade_lock:  # held by this thread, requests run in another
         r = client.post("/api/bot/enable", json={"enabled": False}, headers=H)

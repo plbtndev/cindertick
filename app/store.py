@@ -114,13 +114,18 @@ class Store:
             row = self._db.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
         return row["value"] if row else None
 
+    def set_many(self, values: dict[str, Any]) -> None:
+        """Write several JSON values in one commit: after a crash, all are there or none."""
+        self._write([(k, json.dumps(v)) for k, v in values.items()])
+
     def _set(self, key: str, value: str) -> None:
-        with self._lock:
-            self._db.execute(
-                "INSERT INTO kv(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (key, value),
+        self._write([(key, value)])
+
+    def _write(self, rows: list[tuple[str, str]]) -> None:
+        with self._lock, self._db:  # the connection commits, or rolls back on an error
+            self._db.executemany(
+                "INSERT INTO kv(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", rows
             )
-            self._db.commit()
 
     # ---------------------------------------------------------------- events
     def log(self, kind: str, message: str, level: str = "info", symbol: str | None = None, data: Any = None) -> None:

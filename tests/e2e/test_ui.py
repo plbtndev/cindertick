@@ -163,6 +163,42 @@ def test_unknown_mode_is_not_called_paper(logged_in: Page):
     expect(page.locator("#bot-toggle")).not_to_be_checked()
 
 
+@pytest.mark.parametrize("mode", [None, "toString", "demo"])
+def test_unrecognised_mode_disables_trading(logged_in: Page, mode):
+    page = logged_in
+    patch_json(page, "/status", lambda s: s.update(mode=mode))
+    tab(page, "Home")  # loads the status again
+    expect(page.locator("#mode-chip")).to_have_text("MODE UNKNOWN")
+    expect(page.locator("#bot-toggle")).to_be_disabled()
+    expect(page.locator("#run-now")).to_be_disabled()
+
+
+def test_page_reloads_when_the_account_changes(logged_in: Page):
+    page = logged_in
+    page.evaluate("window.oldPage = true")
+    patch_json(page, "/status", lambda s: s.update(account="live:OTHER", mode="live"))
+    tab(page, "Positions")
+    page.wait_for_function("!window.oldPage")
+
+
+def test_unknown_buy_can_be_released_after_confirming(logged_in: Page):
+    page = logged_in
+    patch_json(page, "/status", lambda s: s.update(unknown_buys=[{"id": "bot-AAA-1", "symbol": "AAA", "qty": 3}]))
+    sent = []
+
+    def release(route):
+        sent.append((route.request.url, route.request.post_data_json))
+        route.fulfill(json={"ok": True})
+
+    page.route("**/api/orders/unknown/**", release)
+    tab(page, "Positions")
+    expect(page.locator("#unknown-buys")).to_contain_text("never confirmed a buy of 3 AAA")
+    page.get_by_role("button", name="It isn't at Alpaca").click()
+    page.locator("#confirm").get_by_role("button", name="It isn't there").click()
+    expect(page.locator(".toast")).to_contain_text("Released")
+    assert sent[0][0].endswith("/bot-AAA-1/release") and sent[0][1] == {"account": "paper:PA3XDEMO"}
+
+
 def test_run_now_trades_only_after_confirmation(logged_in: Page):
     page = logged_in
     bodies = []
@@ -175,7 +211,7 @@ def test_run_now_trades_only_after_confirmation(logged_in: Page):
     button = page.locator("#run-now")
     button.click()  # paused: a scan, no question asked
     expect(page.locator(".toast").first).to_contain_text("dry run")
-    assert bodies == [{"dry_run": True, "mode": "paper"}]
+    assert bodies == [{"dry_run": True, "account": "paper:PA3XDEMO"}]
 
     patch_json(page, "/status", lambda s: s.update(enabled=True, mode="live"))
     button.click()
@@ -187,17 +223,26 @@ def test_run_now_trades_only_after_confirmation(logged_in: Page):
     button.click()
     sheet.get_by_role("button", name="Run now").click()
     expect(button).to_be_enabled()
-    assert bodies[1:] == [{"dry_run": False, "mode": "live"}]
+    assert bodies[1:] == [{"dry_run": False, "account": "paper:PA3XDEMO"}]
 
 
-def test_enable_is_refused_after_the_server_changed_mode(logged_in: Page):
+def test_actions_are_refused_after_the_server_changed_account(logged_in: Page):
     page = logged_in
-    # the dialog shows live, the server is on paper: the two no longer match
-    patch_json(page, "/status", lambda s: s.update(mode="live"))
+    # The server comes back with other keys while the dialog is open. Simulated the
+    # other way round: the page believes in an account the server doesn't have.
+    page.unroute_all(behavior="ignoreErrors")
+    page.route("**/api/status", lambda r: r.fulfill(json={**r.fetch().json(), "account": "live:OTHER", "mode": "live"}))
+    page.reload()
+    expect(page.locator("#mode-chip")).to_have_text("LIVE")
     page.locator(".switch").click()
     page.locator("#confirm").get_by_role("button", name="Start").click()
-    expect(page.locator(".toast.err")).to_contain_text("PAPER account")
+    expect(page.locator(".toast.err")).to_contain_text("different account (PAPER)")
     expect(page.locator("#bot-toggle")).not_to_be_checked()
+    tab(page, "Positions")
+    page.get_by_role("button", name="Close all & stop bot").click()
+    page.locator("#confirm").get_by_role("button", name="Close all").click()
+    expect(page.locator(".toast.err", has_text="different account").last).to_be_visible()
+    expect(page.locator("#positions .row").first).to_be_visible()
 
 
 def test_pause_with_an_order_in_flight_is_reported(logged_in: Page):
@@ -215,13 +260,14 @@ def test_close_all_works_without_positions_and_names_failures(logged_in: Page):
     page.route(
         "**/api/positions/close-all",
         lambda r: r.fulfill(
-            json={"submitted": [], "failed": {"CCC": "A buy order is still open"}, "unprotected": [], "unconfirmed": None}
+            json={"submitted": [], "failed": {"CCC": "A buy order is still open"}, "unprotected": [], "unconfirmed": "down"}
         ),
     )
     tab(page, "Positions")
     page.get_by_role("button", name="Close all & stop bot").click()
     page.locator("#confirm").get_by_role("button", name="Close all").click()
-    expect(page.locator(".toast.err")).to_contain_text("NOT closed: CCC")
+    expect(page.locator(".toast.err", has_text="NOT closed: CCC")).to_be_visible()
+    expect(page.locator(".toast.err", has_text="Could not confirm the result")).to_be_visible()
 
 
 def test_unprotected_position_warning(logged_in: Page):

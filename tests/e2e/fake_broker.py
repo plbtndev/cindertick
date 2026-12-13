@@ -92,6 +92,12 @@ class FakeBroker:
     def stop_protected(self):
         return set()
 
+    def sold_since(self, symbol, ts):
+        return 0
+
+    def unclosed(self):
+        return set()
+
     # writes
     def buy(self, symbol, qty, take_profit, stop_loss, client_order_id=None):
         self.calls.append(("buy", symbol, qty))

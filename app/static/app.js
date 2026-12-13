@@ -161,14 +161,24 @@ async function refresh(quiet = false) {
 }
 
 // ------------------------------------------------------------------ status
+const MODES = {
+  live: { chip: "LIVE", css: "chip-live", about: "Live — real money", does: "place REAL orders with real money on your live account" },
+  paper: { chip: "PAPER", css: "chip-paper", about: "Paper trading", does: "place orders on your paper account" },
+};
 async function loadStatus() {
   const s = await api("/status");
+  if (state.status?.account && s.account && s.account !== state.status.account) {
+    location.reload(); // another account: nothing on this page is right any more
+    throw new Error("The Alpaca account has changed");
+  }
   state.status = s;
 
+  const known = Object.hasOwn(MODES, s.mode);
   const mode = $("#mode-chip");
-  mode.textContent = s.mode === "live" ? "LIVE" : "PAPER";
-  mode.className = "chip " + (s.mode === "live" ? "chip-live" : "chip-paper");
-  $("#about-mode").textContent = s.mode === "live" ? "Live — real money" : "Paper trading";
+  mode.textContent = known ? MODES[s.mode].chip : "MODE UNKNOWN";
+  mode.className = "chip " + (known ? MODES[s.mode].css : "chip-live");
+  $("#about-mode").textContent = known ? MODES[s.mode].about : "Unknown";
+  const canTrade = known && !!s.account;
 
   const mk = $("#market-chip");
   if (s.clock) {
@@ -189,11 +199,21 @@ async function loadStatus() {
   warn.hidden = !bare.length;
   warn.textContent = bare.length ? `UNPROTECTED: ${bare.join(" ")}` : "";
 
+  const lost = s.unknown_buys || [];
+  $("#unknown-buys").hidden = !lost.length;
+  $("#unknown-buys").innerHTML = lost
+    .map(
+      (o) => `<p>Alpaca never confirmed a buy of ${esc(qty(o.qty))} ${esc(o.symbol)}. The bot won't buy ${esc(o.symbol)} until this is clear. Look for it in your Alpaca orders.</p>
+        <button class="btn btn-ghost btn-sm" data-release="${esc(o.id)}">It isn't at Alpaca</button>`
+    )
+    .join("");
+
   const card = $("#bot-card");
   card.classList.toggle("is-on", s.enabled);
   card.classList.toggle("is-halted", !!e.halted);
   $("#bot-toggle").checked = s.enabled;
-  $("#bot-toggle").disabled = false; // off until we know whether this is live or paper
+  // Starting needs a known account, live or paper. Pausing always works.
+  $("#bot-toggle").disabled = !canTrade && !s.enabled;
   let label = s.enabled ? "Running" : "Paused";
   if (s.enabled && e.halted) label = "Halted · loss limit";
   else if (s.enabled && s.clock && !s.clock.is_open) label = "Waiting for open";
@@ -206,36 +226,48 @@ async function loadStatus() {
   $("#bot-error").textContent = e.last_error || "";
   if (!state.running) {
     $("#run-now").textContent = s.enabled ? "Run cycle now" : "Scan signals (dry run)";
-    $("#run-now").disabled = false;
+    $("#run-now").disabled = !canTrade;
   }
   return s;
 }
 
-const ACCOUNT_WARNING = {
-  live: "place REAL orders with real money on your live account",
-  paper: "place orders on your paper account",
-};
-// Ask the server again right before a confirmation: it may have been restarted in
-// another mode, or switched on or off from another device, since the last poll.
+// Ask the server again right before a confirmation: it may have been restarted with
+// other keys, or switched on or off from another device, since the last poll. Actions
+// send `account` back, and the server refuses if it has changed while the dialog was open.
 async function freshStatus() {
   const s = await loadStatus();
-  if (!ACCOUNT_WARNING[s.mode]) throw new Error("Can't tell whether this is a live or paper account");
+  if (!Object.hasOwn(MODES, s.mode)) throw new Error("Can't tell whether this is a live or paper account");
+  if (!s.account) throw new Error(s.broker_error || "Can't reach your Alpaca account");
   return s;
 }
+
+$("#unknown-buys").addEventListener("click", async (e) => {
+  const id = e.target.closest("[data-release]")?.dataset.release;
+  if (!id) return;
+  try {
+    const { account } = await freshStatus();
+    if (!(await confirmSheet("Not at Alpaca?", "Only confirm if you looked in your Alpaca orders and this buy isn't there. The bot may then buy this symbol again.", "It isn't there"))) return;
+    await api(`/orders/unknown/${encodeURIComponent(id)}/release`, { method: "POST", body: { account } });
+    toast("Released");
+  } catch (err) {
+    toast(err.message, true);
+  }
+  loadStatus().catch(() => {});
+});
 
 $("#bot-toggle").addEventListener("change", async (e) => {
   const on = e.target.checked;
   try {
-    let mode;
+    let account;
     if (on) {
       const s = await freshStatus();
-      mode = s.mode; // the server refuses if it is no longer in the mode we show here
-      if (!(await confirmSheet("Start auto-trading?", `The bot will ${ACCOUNT_WARNING[s.mode]} during market hours.`, "Start"))) {
+      account = s.account;
+      if (!(await confirmSheet("Start auto-trading?", `The bot will ${MODES[s.mode].does} during market hours.`, "Start"))) {
         e.target.checked = false;
         return;
       }
     }
-    const r = await api("/bot/enable", { method: "POST", body: { enabled: on, mode } });
+    const r = await api("/bot/enable", { method: "POST", body: { enabled: on, account } });
     if (r.in_flight) toast("Paused, but one order was still being sent. Check Orders.", true);
     else toast(on ? "Auto-trading on" : "Auto-trading paused");
   } catch (err) {
@@ -251,9 +283,9 @@ $("#run-now").addEventListener("click", async (e) => {
   btn.disabled = true;
   try {
     const s = await freshStatus();
-    if (s.enabled && !(await confirmSheet("Run a cycle now?", `If there are signals, the bot will ${ACCOUNT_WARNING[s.mode]} right away.`, "Run now"))) return;
+    if (s.enabled && !(await confirmSheet("Run a cycle now?", `If there are signals, the bot will ${MODES[s.mode].does} right away.`, "Run now"))) return;
     btn.textContent = "Scanning…";
-    const r = await api("/bot/run", { method: "POST", body: { dry_run: !s.enabled, mode: s.mode } });
+    const r = await api("/bot/run", { method: "POST", body: { dry_run: !s.enabled, account: s.account } });
     if (r.error) toast(r.error, true);
     else if (r.skipped) toast(r.skipped);
     else toast(`Done · ${r.orders.length} buy${r.orders.length === 1 ? "" : "s"}, ${r.exits.length} exit${r.exits.length === 1 ? "" : "s"}${r.dry_run ? " (dry run)" : ""}`);
@@ -414,9 +446,10 @@ async function loadPositions() {
 $("#positions").addEventListener("click", async (e) => {
   const sym = e.target.closest("[data-close]")?.dataset.close;
   if (!sym) return;
-  if (!(await confirmSheet(`Close ${sym}?`, "Cancels its stop-loss/take-profit orders and sells the whole position at market.", "Sell all"))) return;
   try {
-    await api(`/positions/${encodeURIComponent(sym)}/close`, { method: "POST" });
+    const s = await freshStatus();
+    if (!(await confirmSheet(`Close ${sym}?`, `Cancels its stop-loss/take-profit orders and sells the whole position at market on your ${s.mode} account.`, "Sell all"))) return;
+    await api(`/positions/${encodeURIComponent(sym)}/close`, { method: "POST", body: { account: s.account } });
     toast(`Closing ${sym}`);
   } catch (err) {
     toast(err.message, true);
@@ -425,13 +458,14 @@ $("#positions").addEventListener("click", async (e) => {
 });
 
 $("#close-all").addEventListener("click", async () => {
-  if (!(await confirmSheet("Close everything?", "Cancels all open orders, sells every position at market and pauses auto-trading.", "Close all"))) return;
   try {
-    const r = await api("/positions/close-all", { method: "POST" });
+    const s = await freshStatus();
+    if (!(await confirmSheet("Close everything?", `Cancels all open orders, sells every position at market on your ${s.mode} account and pauses auto-trading.`, "Close all"))) return;
+    const r = await api("/positions/close-all", { method: "POST", body: { account: s.account } });
     const failed = Object.keys(r.failed);
     if (failed.length) toast(`NOT closed: ${failed.join(", ")}. See Activity and check Alpaca.`, true);
-    else if (r.unconfirmed) toast("Could not confirm the result. Check your positions in Alpaca.", true);
-    else toast(r.submitted.length ? `Closing ${r.submitted.join(", ")}` : "Nothing to close. Orders cancelled, bot paused.");
+    if (r.unconfirmed) toast("Could not confirm the result. Check your positions in Alpaca.", true);
+    if (!failed.length && !r.unconfirmed) toast(r.submitted.length ? `Closing ${r.submitted.join(", ")}` : "Nothing to close. Orders cancelled, bot paused.");
   } catch (err) {
     toast(err.message, true);
   }

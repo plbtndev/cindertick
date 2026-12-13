@@ -18,7 +18,7 @@ from pydantic import BaseModel, ValidationError
 from .auth import COOKIE, Auth
 from .broker import TIMEFRAMES, ExitFailed
 from .config import get_settings
-from .engine import Engine
+from .engine import Conflict, Engine
 from .store import BotSettings, Store
 from .strategies import STRATEGIES
 
@@ -46,7 +46,7 @@ async def lifespan(_: FastAPI):
     store.log("system", f"Bot started ({'LIVE' if cfg.live else 'paper'} mode)")
     if not err:
         try:  # best effort: every cycle checks again before it trades
-            engine.verify_account(await asyncio.to_thread(engine.broker.account))
+            await asyncio.to_thread(engine.ensure_account)
         except Exception as e:  # noqa: BLE001
             log.warning("Could not check the Alpaca account: %s", e)
     await engine.start()
@@ -70,6 +70,11 @@ def broker():
         return engine.broker
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=503, detail=str(e))
+
+
+@app.exception_handler(Conflict)
+async def conflict(_: Request, exc: Conflict):
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
 
 
 @app.exception_handler(Exception)
@@ -130,10 +135,14 @@ def status():
     if not err:
         try:
             clock = engine.broker.clock()
+            engine.ensure_account()
         except Exception as e:  # noqa: BLE001
             err = str(e)
     return {
         "mode": "live" if cfg.live else "paper",
+        # Sent back with every trading action, so it can't hit an account the user didn't see.
+        "account": engine.account,
+        "unknown_buys": engine.unknown_buys(),
         "broker_error": err,
         "enabled": s.enabled,
         "strategy": STRATEGIES[s.strategy].name,
@@ -210,26 +219,21 @@ def put_bot_settings(body: dict[str, Any]):
     return {"settings": new.model_dump()}
 
 
-def require_mode(confirmed: Optional[str]) -> None:
-    """The user confirmed a dialog that named live or paper. Refuse if the server has
-    been restarted in the other mode since."""
-    mode = "live" if cfg.live else "paper"
-    if confirmed != mode:
-        raise HTTPException(409, f"This server is trading on a {mode.upper()} account. Check, then confirm again.")
+class AccountBody(BaseModel):
+    account: Optional[str] = None  # `account` from /api/status, as the user saw it
 
 
-class EnableBody(BaseModel):
+class EnableBody(AccountBody):
     enabled: bool
-    mode: Optional[str] = None  # the mode the user confirmed; needed to enable
 
 
 @app.post("/api/bot/enable", dependencies=[Authed])
 def enable_bot(body: EnableBody):
     if body.enabled:
-        require_mode(body.mode)
         err = engine.broker_error()
         if err:
             raise HTTPException(503, err)
+        engine.confirm_account(body.account)
     drained = engine.set_enabled(body.enabled)
     store.log("system", "Auto-trading ENABLED" if body.enabled else "Auto-trading paused", level="warn" if body.enabled else "info")
     if not drained:
@@ -238,24 +242,24 @@ def enable_bot(body: EnableBody):
     return {"enabled": store.bot_settings().enabled, "in_flight": not drained}
 
 
-class RunBody(BaseModel):
+class RunBody(AccountBody):
     dry_run: bool = True  # trading has to be asked for
-    mode: Optional[str] = None  # as for enabling
 
 
 @app.post("/api/bot/run", dependencies=[Authed])
 async def run_now(body: RunBody):
-    if not body.dry_run:
-        require_mode(body.mode)
     broker()
+    if not body.dry_run:
+        await asyncio.to_thread(engine.confirm_account, body.account)
     return await engine.run_cycle(manual=True, dry_run=body.dry_run)
 
 
 # ------------------------------------------------------------------ actions
 @app.post("/api/positions/{symbol}/close", dependencies=[Authed])
-def close_position(symbol: str):
+def close_position(symbol: str, body: AccountBody):
     symbol = symbol.upper()
     broker()
+    engine.confirm_account(body.account)
     try:
         order = engine.close_position(symbol)
     except ExitFailed as e:
@@ -266,10 +270,12 @@ def close_position(symbol: str):
 
 
 @app.post("/api/positions/close-all", dependencies=[Authed])
-def close_all():
+def close_all(body: AccountBody):
     """Panic button: pause the bot, cancel all orders, flatten everything."""
     try:
-        result = engine.close_all()
+        result = engine.close_all(body.account or "")
+    except Conflict:
+        raise
     except Exception as e:  # noqa: BLE001
         msg = f"CLOSE ALL could not be confirmed: {e}. Auto-trading is paused; check your positions in Alpaca."
         store.log("error", msg, level="error")
@@ -292,6 +298,14 @@ def close_all():
             level="error",
         )
     return result
+
+
+@app.post("/api/orders/unknown/{client_id}/release", dependencies=[Authed])
+def release_buy(client_id: str, body: AccountBody):
+    broker()
+    engine.confirm_account(body.account)
+    engine.release_buy(client_id)
+    return {"ok": True}
 
 
 @app.delete("/api/orders/{order_id}", dependencies=[Authed])

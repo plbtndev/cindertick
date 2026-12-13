@@ -16,6 +16,10 @@ It runs in one Docker container, on a Proxmox LXC or VM.
     nothing limits the loss on that position while the server is down.
   - If a buy is only partly filled after a minute, the bot cancels the rest and places the stop-loss and take-profit
     for the shares it got. Alpaca would otherwise leave them without a stop until the whole order fills.
+    It can only do that once Alpaca confirms the cancellation. Until then those shares have no stop: the app shows a red
+    warning and the bot retries every 30 seconds. If the warning stays, check the order in Alpaca.
+  - If Alpaca never answers a buy, the bot doesn't buy that symbol again until you have checked in Alpaca that the
+    order isn't there. The app shows a button for that.
   - No trade in the last 15 minutes on your data feed means no current price, so the bot skips that buy.
   - **Sell signal**, position held: it cancels that symbol's bracket legs and sells the position.
 - **Strategies** (you choose one and tune it from the app):
@@ -36,7 +40,9 @@ It runs in one Docker container, on a Proxmox LXC or VM.
   - Live signals for each symbol, showing *why* the bot did or didn't trade.
   - Positions, each with a close button, plus a **Close all & stop** panic button. It also cancels pending orders,
     and tells you about anything it could not close.
-  - A red warning if a position could not be closed *and* its stop-loss could not be put back.
+  - A red warning if a position could not be closed *and* its stop-loss could not be put back, or if a closing order
+    ended without selling everything. Fractions of a share can't have a lasting stop at Alpaca, so they count as
+    unprotected too.
   - Orders, with cancel buttons.
   - An activity log.
   - Settings.
@@ -181,7 +187,7 @@ On your phone, open that URL with the Tailscale app connected. Log in with the p
   ```bash
   docker stop cindertick
   # as root. umask 077 makes the archive readable by root only.
-  (umask 077; rm -f cindertick-backup.tgz; tar czf cindertick-backup.tgz data .env)
+  (umask 077 && rm -f cindertick-backup.tgz && tar czf cindertick-backup.tgz data .env)
   docker start cindertick
   ```
 

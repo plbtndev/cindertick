@@ -351,9 +351,52 @@ def test_stop_protected(b, orders, safe):
     assert b.stop_protected() == ({"AAA"} if safe else set())
 
 
+@pytest.mark.parametrize("stop_qty, safe", [("10", False), ("10.5", True)])
+def test_fraction_without_a_stop_is_not_protected(b, stop_qty, safe):
+    b.trading.held = [position("AAA", "10.5")]
+    b.trading.open = [order(type="stop", stop_price="9", qty=stop_qty)]
+    assert b.stop_protected() == ({"AAA"} if safe else set())
+
+
+@pytest.mark.parametrize("cancel_works", [True, False])
+def test_failed_exit_flags_the_uncovered_fraction(b, cancel_works):
+    b.trading.held = [position("AAA", "10.5")]
+    b.trading.close_results = [api_error(403)]
+    if not cancel_works:
+        b.trading.cancel_order_by_id = lambda oid: None
+    with pytest.raises(ExitFailed) as e:
+        b.exit_position("AAA")
+    assert e.value.unprotected is True and "0.5 share is not covered" in str(e.value)
+    assert [r.qty for r in b.trading.submitted] == ([10] if cancel_works else [])
+
+
+def test_close_all_reports_a_market_sell_without_a_position(b):
+    b.trading.held = []
+    b.trading.open = [order(id="s1", symbol="DDD", type="market", qty="1")]
+    b.trading.cancel_orders = lambda: None
+    assert "DDD" in b.close_all()["failed"]
+
+
+def test_sold_since_adds_up_filled_sells(b):
+    seen = []
+
+    def get_orders(filter):
+        seen.append(filter)
+        return [order(filled_qty="3"), order(filled_qty=None), order(filled_qty="1.5")]
+
+    b.trading.get_orders = get_orders
+    assert b.sold_since("AAA", 1_700_000_000) == 4.5
+    assert seen[0].side.value == "sell" and seen[0].status.value == "all" and seen[0].symbols == ["AAA"]
+
+
+def test_protect_says_when_there_is_no_position(b):
+    b.trading.held = []
+    assert b.protect("AAA", 4, 12, 9) is False and b.trading.submitted == []
+
+
 def test_protect_covers_a_partial_fill_once(b):
     b.trading.open = []
-    b.protect("AAA", 4, 12, 9)
+    assert b.protect("AAA", 4, 12, 9) is True
     assert b.trading.submitted[0].qty == 4 and b.trading.submitted[0].stop_loss.stop_price == 9
     b.trading.open = list(BRACKET)
     b.protect("AAA", 4, 12, 9)

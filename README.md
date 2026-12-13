@@ -18,8 +18,8 @@ It runs in one Docker container, on a Proxmox LXC or VM.
     for the shares it got. Alpaca would otherwise leave them without a stop until the whole order fills.
     It can only do that once Alpaca confirms the cancellation. Until then those shares have no stop: the app shows a red
     warning and the bot retries every 30 seconds. If the warning stays, check the order in Alpaca.
-  - If Alpaca never answers a buy, the bot doesn't buy that symbol again until you have checked in Alpaca that the
-    order isn't there. The app shows a button for that.
+  - If the bot loses track of a buy (Alpaca shows neither the order nor its shares), it doesn't buy that symbol again
+    until you have checked in Alpaca that it isn't there. The app shows a button for that.
   - No trade in the last 15 minutes on your data feed means no current price, so the bot skips that buy.
   - **Sell signal**, position held: it cancels that symbol's bracket legs and sells the position.
 - **Strategies** (you choose one and tune it from the app):
@@ -40,9 +40,10 @@ It runs in one Docker container, on a Proxmox LXC or VM.
   - Live signals for each symbol, showing *why* the bot did or didn't trade.
   - Positions, each with a close button, plus a **Close all & stop** panic button. It also cancels pending orders,
     and tells you about anything it could not close.
-  - A red warning if a position could not be closed *and* its stop-loss could not be put back, or if closing it did
-    not finish. Fractions of a share can't have a lasting stop at Alpaca, so they count as
-    unprotected too.
+  - A red warning if a position could not be closed *and* its stop-loss could not be put back. It also appears if a
+    close, or a buy that filled only partly, leaves shares without a stop-loss. Fractions of a share can't have a
+    lasting stop at Alpaca, so they count too. A closing order that is still waiting at Alpaca shows no warning: you
+    can see it under Orders.
   - Orders, with cancel buttons.
   - An activity log.
   - Settings.

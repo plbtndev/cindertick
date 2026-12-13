@@ -4,6 +4,7 @@ the rest of the app (and tests) never touch SDK models."""
 from __future__ import annotations
 
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -215,6 +216,8 @@ class Broker:
             "time_in_force": _v(o.time_in_force),
             "submitted_at": _iso(o.submitted_at),
             "filled_at": _iso(o.filled_at),
+            # no fills after this; None while the order is open
+            "ended_at": _iso(max(filter(None, (o.filled_at, o.canceled_at, o.expired_at)), default=None)),
         }
 
     def portfolio_history(self, period: str = "1M", timeframe: Optional[str] = None) -> dict:
@@ -403,20 +406,27 @@ class Broker:
             time.sleep(CLOSE_RETRY_SECONDS)
         return order
 
-    def protect(self, symbol: str, qty: float, take_profit: Optional[float], stop_loss: Optional[float]) -> bool:
-        """Place exits for shares that have none. Alpaca only activates a bracket's
-        legs once the whole entry has filled, so a partial fill needs its own.
-        False if the position isn't there (yet). Raises ExitFailed if the shares end
-        up without protection."""
+    def protect(
+        self, symbol: str, qty: float, take_profit: Optional[float], stop_loss: Optional[float], buy_id: str
+    ) -> bool:
+        """Place exits for the shares of one buy. Alpaca only activates a bracket's legs
+        once the whole entry has filled, so a partial fill needs its own. Safe to repeat:
+        the exits carry the buy's id, so they aren't confused with yours.
+        False if the position isn't there (yet). Raises ExitFailed if placing them fails.
+        A fraction of a share can't be covered: check `stop_protected` afterwards."""
         if take_profit is None and stop_loss is None:
             return True
         try:
             position = self._position(symbol)
             if position is None:
                 return False
-            qty = int(min(qty, position["qty"]))
-            if self._covered(self._open_orders_with_legs(symbol), stop_loss is not None) < max(qty, 1):
-                self._place_exits(symbol, qty, take_profit, stop_loss)
+            orders = self._open_orders_with_legs(symbol)
+            tag = f"{buy_id}-exit-"
+            own = self._covered([o for o in orders if (o["root_id"] or "").startswith(tag)], stop_loss is not None)
+            free = position["qty"] - self._covered(orders, stop_loss is not None)
+            missing = int(min(qty - own, free))
+            if missing >= 1:
+                self._place_exits(symbol, missing, take_profit, stop_loss, tag)
             return True
         except Exception as e:  # noqa: BLE001
             raise ExitFailed(
@@ -434,10 +444,11 @@ class Broker:
         }
 
     def sold_from(self, buy: dict) -> float:
-        """Shares sold by this buy's own exits or by orders placed after it. Sales from
-        before it are of an earlier holding. Both times are Alpaca's, so our clock
-        doesn't matter."""
+        """How many of an ended buy's shares have certainly been sold: by its own exits,
+        or by orders placed once it had ended. A sale placed before that may have been
+        of other shares, so it doesn't count. All times are Alpaca's, not ours."""
         placed = datetime.fromisoformat(buy["submitted_at"])
+        ended = datetime.fromisoformat(buy["ended_at"]) if buy["ended_at"] else None
         parent = self.trading.get_order_by_id(buy["id"], filter=GetOrderByIdRequest(nested=True))
         own = {str(leg.id) for leg in parent.legs or []}
         req = GetOrdersRequest(
@@ -451,7 +462,7 @@ class Broker:
         return sum(
             _f(o.filled_qty) or 0
             for o in self.trading.get_orders(filter=req)
-            if str(o.id) in own or (o.submitted_at and o.submitted_at > placed)
+            if str(o.id) in own or (ended and o.submitted_at and o.submitted_at > ended)
         )
 
     def unclosed(self) -> set[str]:
@@ -466,14 +477,15 @@ class Broker:
             status=QueryOrderStatus.OPEN, limit=500, nested=True, symbols=[symbol] if symbol else None
         )
         out: dict[str, dict] = {}
-        stack = [(o, False) for o in self.trading.get_orders(filter=req)]
+        stack = [(o, False, o.client_order_id) for o in self.trading.get_orders(filter=req)]
         while stack:
-            o, inactive = stack.pop()
+            o, inactive, root_id = stack.pop()
             d = self._order(o)
             # The exits of a buy that hasn't completely filled don't protect anything yet.
-            out[d["id"]] = {**d, "inactive": inactive}
+            # Only the order we sent carries our id; its legs get one from Alpaca.
+            out[d["id"]] = {**d, "inactive": inactive, "root_id": root_id}
             waiting = inactive or (d["side"] == "buy" and d["status"] != "filled")
-            stack.extend((leg, waiting) for leg in o.legs or [])
+            stack.extend((leg, waiting, root_id) for leg in o.legs or [])
         return [o for o in out.values() if o["status"] not in ENDED]
 
     def _position(self, symbol: str) -> Optional[dict]:
@@ -547,16 +559,20 @@ class Broker:
         if position is None:
             return {"symbol": symbol, "status": "no_position"}
         exits: list[dict] = []
+        closing: list[dict] = []
         for _ in range(CLOSE_ATTEMPTS):  # an order being cancelled is neither protection nor gone
             exits = self._open_orders_with_legs(symbol)
-            market = next((o for o in exits if self._closes(o, position)), None)
-            if market:
-                return market  # the close did reach Alpaca
+            closing = [o for o in exits if self._closes(o, position)]
+            if closing and self._remaining(closing) >= abs(position["qty"] or 0):
+                return closing[0]  # the close did reach Alpaca
             if not any(o["status"] == "pending_cancel" for o in exits):
                 break
             time.sleep(CLOSE_RETRY_SECONDS)
         else:
             raise RuntimeError("its orders are still being cancelled")
+        # A market sell for only some of the shares stays; the others need protection.
+        exits = [o for o in exits if o not in closing]
+        position = {**position, "qty": (position["qty"] or 0) - self._remaining(closing)}
         old = [o for o in cancelled if o["side"] == "sell"]
         stops = [o["stop_price"] for o in old if o["stop_price"] is not None]
         limits = [o["limit_price"] for o in old if o["type"] == "limit" and o["limit_price"] is not None]
@@ -579,10 +595,15 @@ class Broker:
             f"Could not close {symbol}: {cause}. Its stop-loss/take-profit was put back.{rest}", unprotected=bool(rest)
         )
 
-    def _place_exits(self, symbol: str, qty: int, take_profit: Optional[float], stop_loss: Optional[float]) -> None:
+    def _place_exits(
+        self, symbol: str, qty: int, take_profit: Optional[float], stop_loss: Optional[float], tag: str = "exit-"
+    ) -> None:
         if qty < 1:  # GTC exits need whole shares
             raise RuntimeError("less than one whole share held")
-        common: dict[str, Any] = dict(symbol=symbol, qty=qty, side=OrderSide.SELL, time_in_force=TimeInForce.GTC)
+        client_id = f"{tag}{uuid.uuid4().hex}"  # the same for every attempt, so it can't be placed twice
+        common: dict[str, Any] = dict(
+            symbol=symbol, qty=qty, side=OrderSide.SELL, time_in_force=TimeInForce.GTC, client_order_id=client_id
+        )
         if stop_loss is not None and take_profit is not None:
             request: Any = LimitOrderRequest(
                 **common,
@@ -600,7 +621,8 @@ class Broker:
                 return
             except Exception:  # noqa: BLE001
                 # It may have been accepted without us hearing back.
-                if self._covered(self._open_orders_with_legs(symbol), stop_loss is not None) >= qty:
+                found = self.find_order(client_id)
+                if found and found["status"] not in ENDED - {"filled"}:
                     return
                 if attempt == CLOSE_ATTEMPTS - 1:
                     raise

@@ -53,9 +53,9 @@ class FakeBroker:
             order["status"] = "canceled"
         return order
 
-    def protect(self, symbol, qty, take_profit, stop_loss):
+    def protect(self, symbol, qty, take_profit, stop_loss, buy_id):
+        assert buy_id.startswith(f"bot-{symbol}-")
         self.protected.append((symbol, qty, take_profit, stop_loss))
-
         return True
 
     def stop_protected(self):
@@ -342,7 +342,10 @@ def make_uncertain(b):
 
 def age_intents(store, seconds):
     intents = store.get_json("pending_orders")
-    store.set_json("pending_orders", {k: {**v, "ts": v["ts"] - seconds} for k, v in intents.items()})
+    store.set_json("pending_orders", {
+        k: {**v, "ts": v["ts"] - seconds, "missing": v.get("missing") and v["missing"] - seconds}
+        for k, v in intents.items()
+    })
 
 
 def pending(store):
@@ -378,12 +381,13 @@ def test_only_the_user_can_release_an_unknown_buy(make_engine):
     ids = make_uncertain(b)
     eng, store = make_engine(b, cooldown_minutes=0)
     eng.cycle()
+    eng.cycle()
     assert eng.unknown_buys() == []  # too early to bother anyone
     age_intents(store, 300)
     b.day = "2026-01-06"
     eng.cycle()
     assert len(ids) == 1 and [u["id"] for u in eng.unknown_buys()] == ids
-    b.known_orders[ids[0]] = known("AAA", 5)
+    b.known_orders[ids[0]] = known("AAA", 5, "new")
     with pytest.raises(Conflict):
         eng.release_buy(ids[0])
     b.known_orders.clear()
@@ -740,6 +744,25 @@ def test_failed_exit_that_kept_its_protection_is_not_followed(make_engine):
     assert not eng._unsettled()
 
 
+def test_failed_exit_is_always_on_record(make_engine):
+    b = FakeBroker({"AAA": FLAT}, positions=[pos("AAA")])
+    eng, store = make_engine(b)
+
+    def fail(symbol):
+        raise ExitFailed("no stop", unprotected=True)
+
+    b.exit_position, seen, save = fail, [], store.set_json
+
+    def watch(key, value):
+        save(key, value)
+        seen.append("AAA" in (store.get_json("closing") or {}) or "AAA" in (store.get_json("unprotected") or {}))
+
+    store.set_json = watch
+    with pytest.raises(ExitFailed):
+        eng.close_position("AAA")
+    assert all(seen[seen.index(True):]) and store.get_json("unprotected") == {"AAA": "no stop"}
+
+
 def test_accepted_close_keeps_an_earlier_warning_until_it_is_sold(make_engine):
     b = FakeBroker({"AAA": FLAT}, positions=[pos("AAA")])
     eng, _ = make_engine(b)
@@ -767,7 +790,7 @@ def test_new_account_never_touches_the_old_ones_state(make_engine):
     eng, store = make_engine(b)
     eng.ensure_account()
     eng._set_unprotected({"OLD": "no stop"})
-    eng._save_intent("c1", {"symbol": "OLD", "qty": 1, "cost": 1, "ts": 1.0, "day": b.day, "tp": None, "sl": None})
+    eng._save_intent("c1", {"symbol": "OLD", "qty": 1, "cost": 1, "ts": 1.0, "tp": None, "sl": None})
     b.account_number = "PA2"
     for act in (lambda e: e.refresh_unprotected(b), lambda e: e.close_all(), lambda e: e.close_position("AAA")):
         fresh = Engine(store, eng.cfg, broker_factory=lambda cfg: b)  # startup could not verify
@@ -836,8 +859,42 @@ def test_scan_does_not_settle_orders(make_engine):
 def test_partial_fill_sold_and_replaced_by_the_user_is_left_alone(make_engine):
     b, eng, store = partial(make_engine, age=120)
     b.sold["AAA"], b._positions = 10, [pos("AAA", 50)]
+    b.stops, b.idle = {"AAA"}, {"AAA"}
     eng.settle()
     assert b.protected == [] and pending(store) == []
+    eng.settle()
+    assert eng.state["unprotected"] == {} and not eng._unsettled()
+
+
+@pytest.mark.parametrize("sold", [10, 0])
+def test_shares_left_without_a_stop_after_a_partial_fill_are_flagged(make_engine, sold):
+    """A fraction of a share, or a sale that may have been of other shares."""
+    b, eng, store = partial(make_engine, age=120)
+    b.sold["AAA"], b.idle = sold, {"AAA"}
+    eng.settle()
+    assert pending(store) == [] and eng.state["unprotected"] == {}  # lists may be behind
+    eng.settle()
+    assert "AAA" in eng.state["unprotected"]
+
+
+def test_partial_fill_is_followed_until_all_its_shares_show_up(make_engine):
+    b, eng, store = partial(make_engine, age=120)
+    b._positions = [pos("AAA", 4)]
+    eng.settle()
+    assert len(b.protected) == 1 and pending(store) == ["AAA"]
+    b._positions = [pos("AAA", 10)]
+    eng.settle()
+    assert len(b.protected) == 2 and pending(store) == []
+
+
+def test_partial_fill_with_fewer_shares_is_not_followed_forever(make_engine, monkeypatch):
+    b, eng, store = partial(make_engine, age=120)
+    b._positions = [pos("AAA", 4)]  # you sold some while it was still buying
+    eng.settle()
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now + 61)
+    eng.settle()
+    assert pending(store) == []
 
 
 def test_failed_lookups_do_not_hide_a_partial_fill(make_engine):
@@ -863,3 +920,55 @@ def test_late_partial_buy_next_to_the_users_shares_is_protected(make_engine):
     eng.settle()
     assert b.exited == [] and b.protected == [("AAA", 10, 9.36, 8.82)]
     assert "10 shares" in eng.state["unprotected"]["AAA"] and pending(store) == []
+
+
+def test_fill_stays_reserved_on_later_days(make_engine):
+    b = FakeBroker({"AAA": BUY_SERIES, "BBB": BUY_SERIES})
+    eng, store = make_engine(b, max_positions=1, cooldown_minutes=0)
+    eng.cycle()
+    b.day = "2026-01-07"  # good-till-cancelled: it filled days later, and positions lag
+    eng.settle()
+    eng.cycle()
+    assert [x[0] for x in b.bought] == ["AAA"] and pending(store) == ["AAA"]
+    age_intents(store, 300)
+    cid = eng.unknown_buys()[0]["id"]  # by now the user is asked
+    b._positions = [pos("AAA")]
+    with pytest.raises(Conflict):
+        eng.release_buy(cid)
+    b._positions = []
+    eng.release_buy(cid)
+    assert pending(store) == []
+
+
+def test_partial_fill_is_kept_on_later_days_until_protected(make_engine):
+    b, eng, store = partial(make_engine, age=120)
+    b._positions, b.day = [], "2026-01-07"
+    eng.settle()  # no position, no sale: the shares must be somewhere
+    assert pending(store) == ["AAA"] and b.protected == []
+    b._positions = [pos("AAA", 10)]
+    eng.settle()
+    assert len(b.protected) == 1 and pending(store) == []
+
+
+def test_warning_stays_until_a_partial_fill_shows_up_as_a_position(make_engine):
+    b, eng, store = partial(make_engine, age=120)
+    b.end_order = lambda cid: b.known_orders[cid]
+    b._positions = []
+    eng.settle()
+    eng.refresh_unprotected(b)
+    assert "AAA" in eng.state["unprotected"]
+
+
+def test_stop_counts_before_the_switch_can_be_turned_back_on(make_engine):
+    b = FakeBroker({"AAA": FLAT})
+    eng, store = make_engine(b)
+    before, seen, update = eng.stop_epoch, [], store.update_bot_settings
+
+    def watch(**changes):
+        seen.append((changes["enabled"], eng.stop_epoch, eng._switch_lock.locked()))
+        return update(**changes)
+
+    store.update_bot_settings = watch
+    eng.set_enabled(False)
+    eng.set_enabled(True)
+    assert seen == [(False, before + 1, True), (True, before + 1, True)]

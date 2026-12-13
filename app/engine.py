@@ -225,9 +225,9 @@ class Engine:
         try:
             order = b.exit_position(symbol)
         except ExitFailed as e:
-            self._untrack_close(symbol)  # it was put back, or the warning below says otherwise
-            if e.unprotected:
+            if e.unprotected:  # saved first: if we are interrupted, one of the two must exist
                 self._set_unprotected({**self.state["unprotected"], symbol: str(e)})
+            self._untrack_close(symbol)
             raise
         if order.get("status") == "no_position":
             self._untrack_close(symbol)
@@ -244,7 +244,7 @@ class Engine:
         return self.store.get_json("closing", {}) or {}
 
     def _check_closes(self, b: Any) -> None:
-        """Warn if a closing order ended without selling everything."""
+        """Warn about positions that should be closed or covered by now, but are neither."""
         with self._trade_lock:
             closing = self._closing()
             if not closing:
@@ -263,7 +263,7 @@ class Engine:
                     closing[symbol] = 1  # the position list may just be behind: look again
                 else:
                     del closing[symbol]
-                    message = f"{symbol}: closing it did not finish, and it has no stop-loss for all its shares."
+                    message = f"{symbol}: you still hold shares that are neither being sold nor covered by a stop-loss."
                     self._set_unprotected({**self.state["unprotected"], symbol: message})
                     self.store.log("error", message, level="error", symbol=symbol)
             self.store.set_json("closing", closing)
@@ -281,6 +281,8 @@ class Engine:
         self.ensure_account()  # the warnings may belong to another one
         with self._trade_lock:
             held = {p["symbol"] for p in b.positions()}
+            # Shares we know were bought count as held before the position list shows them.
+            held |= {i["symbol"] for i in self._intents().values() if i.get("partial")}
             safe = b.stop_protected()
             self._set_unprotected({s: m for s, m in self.state["unprotected"].items() if s in held and s not in safe})
 
@@ -356,21 +358,26 @@ class Engine:
         return bool(self._intents() or self._closing() or self.state["unprotected"])
 
     def unknown_buys(self) -> list[dict]:
-        """Buys we never got an answer for and that Alpaca doesn't know."""
+        """Buys that Alpaca doesn't know, or whose shares are neither held nor sold."""
         return [
             {"id": client_id, "symbol": i["symbol"], "qty": i["qty"]}
             for client_id, i in self._intents().items()
-            if not i.get("accepted") and time.time() - i["ts"] > ASK_ABOUT_BUY_SECONDS
+            if i.get("missing") and time.time() - i["missing"] > ASK_ABOUT_BUY_SECONDS
         ]
 
     def release_buy(self, client_id: str) -> None:
-        """The user has checked that Alpaca never got this buy."""
+        """The user has checked that neither this buy nor its shares are at Alpaca."""
         b = self.broker
         self.ensure_account()
         with self._trade_lock:
             intent = self._intents().get(client_id)
-            if intent is None or intent.get("accepted") or b.find_order(client_id):
-                raise Conflict("Alpaca has this order after all. The bot is following it.")
+            if intent is None or not intent.get("missing"):
+                raise Conflict("The bot is following this order again. Nothing to release.")
+            order = b.find_order(client_id)
+            if order and (
+                order["status"] not in ENDED or any(p["symbol"] == intent["symbol"] for p in b.positions())
+            ):
+                raise Conflict("Alpaca has this order or its shares after all. The bot is following it.")
             self._save_intent(client_id, None)
             self.store.log(
                 "system", f"Buy order for {intent['symbol']} released: not at Alpaca", level="warn", symbol=intent["symbol"]
@@ -430,23 +437,27 @@ class Engine:
     def _settle_one(self, b: Any, client_id: str, intent: dict) -> str:
         """Returns "open", "filled" or "unfilled". The intent is dropped unless open."""
         sym = intent["symbol"]
+
+        def note(**changes: Any) -> None:
+            nonlocal intent
+            if any(intent.get(k) != v for k, v in changes.items()):
+                intent = {**intent, **changes}
+                self._save_intent(client_id, intent)
+
         order = b.find_order(client_id)
         if order is None:
-            return "open"  # no proof that it isn't on its way: only the user can release it
+            # No proof that it isn't on its way: only the user can release it.
+            note(missing=intent.get("missing") or time.time())
+            return "open"
         if not intent.get("accepted"):
-            intent = {**intent, "accepted": True}
-            self._save_intent(client_id, intent)
+            note(accepted=True)
             self._set_cooldown(sym, intent["ts"])
             self.store.log("trade", f"BUY {sym} x{intent['qty']} confirmed by Alpaca", symbol=sym, data=order)
 
         def note_partial() -> float:
             """Remember a partial fill, so that a later failed lookup can't hide it."""
-            nonlocal intent
             filled = order["filled_qty"] or 0
-            partial = filled if 0 < filled < intent["qty"] else None
-            if partial != intent.get("partial"):
-                intent = {**intent, "partial": partial}
-                self._save_intent(client_id, intent)
+            note(partial=filled if 0 < filled < intent["qty"] else None)
             return filled
 
         filled = note_partial()
@@ -464,17 +475,23 @@ class Engine:
             # Of these shares, how many are still held? They may be sold already, or the
             # position list may not show them yet. Completely filled and held: nothing to do.
             left = filled if position and not flatten and filled >= intent["qty"] else filled - b.sold_from(order)
-            if position is None and left > 0 and self._trading_day(b.clock()) == intent["day"]:
-                return "open"
-            if position is None or left <= 0:
+            if left <= 0:
+                # Alpaca doesn't say whose shares were sold. If some are still held, make
+                # sure that they are covered before we stop looking.
+                if position and (flatten or intent["sl"] is not None):
+                    self._track_close(sym)
                 self._save_intent(client_id, None)
                 return "filled"
+            if position is None:
+                note(missing=intent.get("missing") or time.time())
+                return "open"
+        note(missing=None)
         # From here on, if something fails the intent stays and the next pass tries again.
         if filled and flatten:
             if position["qty"] > left:
                 # You hold more than the late buy, so closing the position would sell shares
                 # that aren't ours to sell. Protect ours and leave the rest to the user.
-                if filled < intent["qty"] and not b.protect(sym, left, intent["tp"], intent["sl"]):
+                if filled < intent["qty"] and not b.protect(sym, left, intent["tp"], intent["sl"], client_id):
                     return "open"
                 self._flag_intent(
                     client_id,
@@ -485,8 +502,15 @@ class Engine:
             else:
                 self._exit(b, sym)  # finishes "close all"
         elif 0 < filled < intent["qty"]:
-            if not b.protect(sym, left, intent["tp"], intent["sl"]):
+            if not b.protect(sym, left, intent["tp"], intent["sl"], client_id):
                 return "open"
+            if position["qty"] < left:
+                # The position list may still be catching up with the fill.
+                note(behind=intent.get("behind") or time.time())
+                if time.time() - intent["behind"] < PARTIAL_FILL_SECONDS:
+                    return "open"
+            if intent["sl"] is not None:
+                self._track_close(sym)  # warns if anything is left uncovered, like a fraction
             self.store.log(
                 "trade",
                 f"BUY {sym} filled {filled:g} of {intent['qty']}; the rest was cancelled",
@@ -698,7 +722,6 @@ class Engine:
                             "qty": qty,
                             "cost": qty * price,
                             "ts": ts,
-                            "day": self._trading_day(clock),
                             "tp": tp,
                             "sl": sl,
                         }

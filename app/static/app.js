@@ -162,10 +162,11 @@ async function refresh(quiet = false) {
 }
 
 // ------------------------------------------------------------------ status
-const MODES = {
+// A Map, because it compares keys exactly: ["paper"] or "toString" is not a mode.
+const MODES = new Map(Object.entries({
   live: { chip: "LIVE", css: "chip-live", about: "Live — real money", does: "place REAL orders with real money on your live account" },
   paper: { chip: "PAPER", css: "chip-paper", about: "Paper trading", does: "place orders on your paper account" },
-};
+}));
 async function loadStatus() {
   const s = await api("/status");
   if (state.account && s.account && s.account !== state.account) {
@@ -175,12 +176,12 @@ async function loadStatus() {
   state.account = s.account || state.account;
   state.status = s;
 
-  const known = Object.hasOwn(MODES, s.mode);
+  const known = MODES.get(s.mode);
   const mode = $("#mode-chip");
-  mode.textContent = known ? MODES[s.mode].chip : "MODE UNKNOWN";
-  mode.className = "chip " + (known ? MODES[s.mode].css : "chip-live");
-  $("#about-mode").textContent = known ? MODES[s.mode].about : "Unknown";
-  const canTrade = known && !!s.account;
+  mode.textContent = known ? known.chip : "MODE UNKNOWN";
+  mode.className = "chip " + (known ? known.css : "chip-live");
+  $("#about-mode").textContent = known ? known.about : "Unknown";
+  const canTrade = !!known && !!s.account;
 
   const mk = $("#market-chip");
   if (s.clock) {
@@ -205,7 +206,7 @@ async function loadStatus() {
   $("#unknown-buys").hidden = !lost.length;
   $("#unknown-buys").innerHTML = lost
     .map(
-      (o) => `<p>Alpaca never confirmed a buy of ${esc(qty(o.qty))} ${esc(o.symbol)}. The bot won't buy ${esc(o.symbol)} until this is clear. Look for it in your Alpaca orders.</p>
+      (o) => `<p>The bot lost track of a buy of ${esc(qty(o.qty))} ${esc(o.symbol)}: Alpaca doesn't show the order or its shares. It won't buy ${esc(o.symbol)} until this is clear. Look at your orders and positions in Alpaca.</p>
         <button class="btn btn-ghost btn-sm" data-release="${esc(o.id)}">It isn't at Alpaca</button>`
     )
     .join("");
@@ -238,7 +239,7 @@ async function loadStatus() {
 // send `account` back, and the server refuses if it has changed while the dialog was open.
 async function freshStatus() {
   const s = await loadStatus();
-  if (!Object.hasOwn(MODES, s.mode)) throw new Error("Can't tell whether this is a live or paper account");
+  if (!MODES.has(s.mode)) throw new Error("Can't tell whether this is a live or paper account");
   if (!s.account) throw new Error(s.broker_error || "Can't reach your Alpaca account");
   return s;
 }
@@ -248,7 +249,7 @@ $("#unknown-buys").addEventListener("click", async (e) => {
   if (!id) return;
   try {
     const { account } = await freshStatus();
-    if (!(await confirmSheet("Not at Alpaca?", "Only confirm if you looked in your Alpaca orders and this buy isn't there. The bot may then buy this symbol again.", "It isn't there"))) return;
+    if (!(await confirmSheet("Not at Alpaca?", "Only confirm if you looked in Alpaca and neither this order nor its shares are there. The bot may then buy this symbol again.", "It isn't there"))) return;
     await api(`/orders/unknown/${encodeURIComponent(id)}/release`, { method: "POST", body: { account } });
     toast("Released");
   } catch (err) {
@@ -264,7 +265,7 @@ $("#bot-toggle").addEventListener("change", async (e) => {
     if (on) {
       const s = await freshStatus();
       account = s.account;
-      if (!(await confirmSheet("Start auto-trading?", `The bot will ${MODES[s.mode].does} during market hours.`, "Start"))) {
+      if (!(await confirmSheet("Start auto-trading?", `The bot will ${MODES.get(s.mode).does} during market hours.`, "Start"))) {
         e.target.checked = false;
         return;
       }
@@ -285,7 +286,7 @@ $("#run-now").addEventListener("click", async (e) => {
   btn.disabled = true;
   try {
     const s = await freshStatus();
-    if (s.enabled && !(await confirmSheet("Run a cycle now?", `If there are signals, the bot will ${MODES[s.mode].does} right away.`, "Run now"))) return;
+    if (s.enabled && !(await confirmSheet("Run a cycle now?", `If there are signals, the bot will ${MODES.get(s.mode).does} right away.`, "Run now"))) return;
     btn.textContent = "Scanning…";
     const r = await api("/bot/run", { method: "POST", body: { dry_run: !s.enabled, account: s.account } });
     if (r.error) toast(r.error, true);

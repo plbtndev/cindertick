@@ -163,7 +163,7 @@ def test_unknown_mode_is_not_called_paper(logged_in: Page):
     expect(page.locator("#bot-toggle")).not_to_be_checked()
 
 
-@pytest.mark.parametrize("mode", [None, "toString", "demo"])
+@pytest.mark.parametrize("mode", [None, "toString", "demo", ["paper"], ["live"]])
 def test_unrecognised_mode_disables_trading(logged_in: Page, mode):
     page = logged_in
     patch_json(page, "/status", lambda s: s.update(mode=mode))
@@ -195,7 +195,7 @@ def test_page_remembers_the_account_while_alpaca_is_down(logged_in: Page):
     assert page.evaluate("window.oldPage") is True
     answer["account"] = None
     tab(page, "Orders")
-    page.wait_for_timeout(300)
+    page.wait_for_function("state.status.account === null")
     answer["account"] = "live:OTHER"
     tab(page, "Positions")
     page.wait_for_function("!window.oldPage")
@@ -212,7 +212,7 @@ def test_unknown_buy_can_be_released_after_confirming(logged_in: Page):
 
     page.route("**/api/orders/unknown/**", release)
     tab(page, "Positions")
-    expect(page.locator("#unknown-buys")).to_contain_text("never confirmed a buy of 3 AAA")
+    expect(page.locator("#unknown-buys")).to_contain_text("lost track of a buy of 3 AAA")
     page.get_by_role("button", name="It isn't at Alpaca").click()
     page.locator("#confirm").get_by_role("button", name="It isn't there").click()
     expect(page.locator(".toast")).to_contain_text("Released")

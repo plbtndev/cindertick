@@ -215,9 +215,9 @@ def test_release_needs_a_buy_alpaca_does_not_know(trading):
     body = {"account": "paper:PA1"}
     path = "/api/orders/unknown/c1/release"
     assert client.post(path, json=body, headers=H).status_code == 409  # no such buy
-    main.store.set_json("pending_orders", {"c1": {"symbol": "AAA", "qty": 3, "cost": 9, "ts": 1.0}})
+    main.store.set_json("pending_orders", {"c1": {"symbol": "AAA", "qty": 3, "cost": 9, "ts": 1.0, "missing": 2.0}})
     assert client.get("/api/status").json()["unknown_buys"] == [{"id": "c1", "symbol": "AAA", "qty": 3}]
-    stub.find_order = lambda cid: {"id": "x"}
+    stub.find_order = lambda cid: {"id": "x", "status": "new"}
     assert client.post(path, json=body, headers=H).status_code == 409  # it arrived after all
     stub.find_order = lambda cid: None
     assert client.post(path, json=body, headers=H).status_code == 200

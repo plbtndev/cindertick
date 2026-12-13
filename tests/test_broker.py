@@ -21,7 +21,7 @@ def api_error(status, message="nope"):
 def order(**kw):
     base = dict.fromkeys(
         ["client_order_id", "order_type", "type", "order_class", "qty", "notional", "filled_qty", "filled_avg_price",
-         "limit_price", "stop_price", "time_in_force", "submitted_at", "filled_at", "legs"]
+         "limit_price", "stop_price", "time_in_force", "submitted_at", "filled_at", "canceled_at", "expired_at", "legs"]
     )
     return NS(**{**base, "id": "o1", "symbol": "AAA", "side": "sell", "status": "new", **kw})
 
@@ -97,6 +97,8 @@ class FakeClient:
         return order(id=oid, legs=self.legs)
 
     def get_order_by_client_id(self, cid):
+        if self.by_client_id is None:
+            raise api_error(404)
         return self._give(self.by_client_id)
 
 
@@ -220,7 +222,7 @@ def test_exit_timeout_that_went_through_is_not_an_error(b):
     def cancel_then_market(oid):  # the close order shows up at Alpaca
         cancel(oid)
         b.trading.open = [o for o in b.trading.open if o.type == "market"] + (
-            [] if any(o.type == "market" for o in b.trading.open) else [order(id="mkt", type="market")]
+            [] if any(o.type == "market" for o in b.trading.open) else [order(id="mkt", type="market", qty="10")]
         )
 
     b.trading.cancel_order_by_id = cancel_then_market
@@ -318,6 +320,25 @@ def test_close_all_closes_a_short(b):
 
 
 # ------------------------------------------------- what counts as protection
+@pytest.mark.parametrize("submit_fails", [False, True])
+def test_partial_market_sell_is_not_a_complete_close(b, submit_fails):
+    half = order(id="half", type="market", qty="5")
+    b.trading.open = [*BRACKET, half]
+    b.trading.close_results = [api_error(403)]
+
+    def cancel(oid):
+        b.trading.cancelled.append(oid)
+        if oid != "half":  # this one can't be cancelled
+            b.trading.open = [o for o in b.trading.open if o.id != oid]
+
+    b.trading.cancel_order_by_id = cancel
+    b.trading.submit_results = [api_error(500)] * 10 if submit_fails else []
+    with pytest.raises(ExitFailed) as e:
+        b.exit_position("AAA")
+    assert e.value.unprotected is submit_fails
+    assert {r.qty for r in b.trading.submitted} == {5}  # the other five, never more than is held
+
+
 def test_exit_does_not_cancel_a_close_that_is_already_waiting(b):
     b.trading.open = [order(id="mkt", type="market", qty="10")]
     assert b.exit_position("AAA")["id"] == "mkt" and b.trading.cancelled == []
@@ -393,34 +414,77 @@ def test_sold_from_counts_only_sales_of_this_buy(b):
         return [
             sell("earlier", -30, "10"),  # of a holding from before the buy
             sell("own-leg", -0.01, "3"),
-            sell("later", 5, "1.5"),
-            sell("unfilled", 6, None),
+            sell("while-buying", 20, "10"),  # may have filled before the buy did
+            sell("later", 65, "1.5"),
+            sell("unfilled", 66, None),
         ]
 
     b.trading.get_orders, b.trading.legs = get_orders, [order(id="own-leg")]
-    assert b.sold_from({"id": "b1", "symbol": "AAA", "submitted_at": t0.isoformat()}) == 4.5
+    buy = order(id="b1", side="buy", submitted_at=t0, canceled_at=t0 + timedelta(seconds=60))
+    assert b.sold_from(b._order(buy)) == 4.5
+    buy.canceled_at = None  # no end known: only its own exits are certain
+    assert b.sold_from(b._order(buy)) == 3
     assert seen[0].side.value == "sell" and seen[0].status.value == "all" and seen[0].symbols == ["AAA"]
 
 
-def test_protect_covers_its_shares_next_to_the_users(b):
+def placed(req, **kw):
+    """How Alpaca lists exits it accepted: the stop waits under the target, with its own id."""
+    leg = order(id="own-sl", client_order_id="alpacas", type="stop", stop_price="9", qty=req.qty, status="held")
+    return order(id="own", client_order_id=req.client_order_id, type="limit", limit_price="12", qty=req.qty, legs=[leg])
+
+
+@pytest.mark.parametrize("users_stop", [None, "5", "2"])
+def test_protect_covers_its_shares_next_to_the_users(b, users_stop):
     b.trading.held = [position("AAA", "15")]
+    users = [order(id="u", client_order_id="mine", type="stop", stop_price="8", qty=users_stop)] if users_stop else []
+    b.trading.open = list(users)
+    assert b.protect("AAA", 10, 12, 9, "bot-1") and [r.qty for r in b.trading.submitted] == [10]
+    b.trading.open = [*users, placed(b.trading.submitted[0])]
+    assert b.protect("AAA", 10, 12, 9, "bot-1") and len(b.trading.submitted) == 1  # safe to repeat
+
+
+def test_protect_never_covers_more_than_is_held(b):
+    b.trading.held = [position("AAA", "15")]
+    b.trading.open = [order(id="u", type="stop", stop_price="8", qty="12")]
+    assert b.protect("AAA", 10, 12, 9, "bot-1") and [r.qty for r in b.trading.submitted] == [3]
+
+
+def test_protect_leaves_the_fraction_to_the_stop_check(b):
+    b.trading.held = [position("AAA", "14.5")]
     b.trading.open = []
-    assert b.protect("AAA", 10, 12, 9) and b.trading.submitted[0].qty == 10
-    b.trading.open = [order(type="stop", stop_price="9", qty="10")]
-    assert b.protect("AAA", 10, 12, 9) and len(b.trading.submitted) == 1
+    assert b.protect("AAA", 9.5, 12, 9, "bot-1") and [r.qty for r in b.trading.submitted] == [9]
+    b.trading.open = [placed(b.trading.submitted[0]), order(id="u", type="stop", stop_price="8", qty="5")]
+    assert b.stop_protected() == set()
+
+
+def test_exits_accepted_without_an_answer_are_not_placed_twice(b):
+    b.trading.held = [position("AAA", "15")]
+    b.trading.open = [order(id="u", type="stop", stop_price="8", qty="5")]
+    b.trading.submit_results = [requests.ReadTimeout()]
+    b.trading.by_client_id = order(id="own", type="limit", limit_price="12", qty="10")
+    assert b.protect("AAA", 10, 12, 9, "bot-1") and len(b.trading.submitted) == 1
+
+
+def test_the_users_stop_does_not_hide_that_placing_exits_failed(b):
+    b.trading.held = [position("AAA", "15")]
+    b.trading.open = [order(id="u", type="stop", stop_price="8", qty="5")]
+    b.trading.submit_results = [api_error(500)] * 10
+    with pytest.raises(ExitFailed):
+        b.protect("AAA", 5, 12, 9, "bot-1")
+    assert len({r.client_order_id for r in b.trading.submitted}) == 1  # Alpaca refuses an id it already has
 
 
 def test_protect_says_when_there_is_no_position(b):
     b.trading.held = []
-    assert b.protect("AAA", 4, 12, 9) is False and b.trading.submitted == []
+    assert b.protect("AAA", 4, 12, 9, "bot-1") is False and b.trading.submitted == []
 
 
 def test_protect_covers_a_partial_fill_once(b):
     b.trading.open = []
-    assert b.protect("AAA", 4, 12, 9) is True
+    assert b.protect("AAA", 4, 12, 9, "bot-1") is True
     assert b.trading.submitted[0].qty == 4 and b.trading.submitted[0].stop_loss.stop_price == 9
-    b.trading.open = list(BRACKET)
-    b.protect("AAA", 4, 12, 9)
+    b.trading.open = list(BRACKET)  # every share held has a stop now
+    b.protect("AAA", 4, 12, 9, "bot-1")
     assert len(b.trading.submitted) == 1
 
 
@@ -428,7 +492,7 @@ def test_protect_failure_is_unprotected(b):
     b.trading.open = []
     b.trading.submit_results = [api_error(422)] * 10
     with pytest.raises(ExitFailed) as e:
-        b.protect("AAA", 4, 12, 9)
+        b.protect("AAA", 4, 12, 9, "bot-1")
     assert e.value.unprotected is True
 
 

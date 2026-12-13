@@ -11,8 +11,10 @@ It runs in one Docker container, on a Proxmox LXC or VM.
 
 - **The trading loop.** Every *N* minutes during market hours, the bot evaluates a strategy on each symbol in your
   watchlist, using only closed bars.
-  - **Buy signal**, no position held: it places a market buy as a **bracket order**. The stop-loss and take-profit
-    are held on Alpaca's servers, so they still protect you if this server is down.
+  - **Buy signal**, no position held: it places a market buy with a stop-loss and a take-profit attached. Alpaca
+    holds both, so they still work if this server is down. **If you set stop-loss to 0, there is no stop**, and
+    nothing limits the loss on that position while the server is down.
+  - No trade in the last 15 minutes on your data feed means no current price, so the bot skips that buy.
   - **Sell signal**, position held: it cancels that symbol's bracket legs and sells the position.
 - **Strategies** (you choose one and tune it from the app):
   - *SMA Crossover*: trend following.
@@ -22,14 +24,17 @@ It runs in one Docker container, on a Proxmox LXC or VM.
   - Position size as a % of equity.
   - A cap on open positions.
   - Stop-loss % and take-profit %.
-  - A daily loss limit. It blocks new entries for the rest of the day; exits still run.
+  - A daily loss limit. Once hit, it blocks new entries for the rest of the trading day, even if your equity
+    recovers or the bot restarts. Exits still run.
   - A re-entry cooldown.
   - **Long-only**, so the bot never shorts.
 - **Mobile app:**
   - Equity and day P/L, with an equity chart you can scrub.
   - An auto-trading switch, with confirmation.
   - Live signals for each symbol, showing *why* the bot did or didn't trade.
-  - Positions, each with a close button, plus a **Close all & stop** panic button.
+  - Positions, each with a close button, plus a **Close all & stop** panic button. It also cancels pending orders,
+    and tells you about anything it could not close.
+  - A red warning if a position could not be closed *and* its stop-loss could not be put back.
   - Orders, with cancel buttons.
   - An activity log.
   - Settings.
@@ -38,6 +43,7 @@ It runs in one Docker container, on a Proxmox LXC or VM.
   - Paper trading by default. Live trading needs `ALPACA_PAPER=false` **and** `ALLOW_LIVE_TRADING=true`.
   - Password login.
   - The UI is reachable only through your tailnet.
+  - If the API keys change to another Alpaca account (paper to live, for example), auto-trading pauses itself.
 
 ### Things to know
 
@@ -111,6 +117,7 @@ bash create-lxc.sh
 ```
 
 This creates an unprivileged Debian container (2 cores, 1 GB RAM, 8 GB disk, starts on boot) and installs Docker in it.
+If something fails halfway, run it again: it continues with the same container. Use `NEW=1` to create a separate one.
 
 ### Option B: VM
 
@@ -138,7 +145,7 @@ pct exec <CTID> -- bash -c "mkdir -p /opt/cindertick && tar xzf /opt/bot.tgz -C 
 1. In the [Tailscale admin console](https://login.tailscale.com/admin/dns), go to **DNS** and turn on **MagicDNS** and
    **HTTPS Certificates**.
 2. Go to **Settings → Keys** and generate an **auth key**. It only needs to work once: the device remembers its
-   login in a Docker volume.
+   login in `tailscale-state/`, and you can then blank `TS_AUTHKEY` in `.env`.
 
 ## 6. Install and start
 
@@ -156,16 +163,27 @@ On your phone, open that URL with the Tailscale app connected. Log in with the p
 
 - **Already run Tailscale on the LXC/VM itself?** Use `bash deploy/install.sh host-tailscale`, then
   `sudo tailscale serve --bg 8000`.
-- **Want LAN access too?** Uncomment `ports:` under the `tailscale` service in `docker-compose.yml` and set
-  `COOKIE_SECURE=false`.
+- **At home on your LAN?** Use the same `https://` URL. Tailscale connects the two devices directly over the LAN when it
+  can. Don't publish port 8000: it is plain HTTP, so your password could be read on the network.
 
 ## 7. Running it
 
 - **Update:** run `bash deploy/install.sh` again. It does `git pull` if there's a remote, then rebuilds and restarts.
+  It remembers whether you chose `host-tailscale`, so you don't need to repeat that.
 - **Logs:** `docker logs -f cindertick`
-- **Stop:** `docker compose down`. Bracket stop-losses stay active on Alpaca.
-- **Back up:** the `data/` folder (settings + activity log), plus `.env`. You can also back up the whole CT/VM with
-  Proxmox Backup.
+- **Stop:** `docker stop cindertick`. Stop-loss and take-profit orders stay active on Alpaca.
+- **Back up:** stop the bot first. The database keeps recent changes in a second file, so copying it while the bot
+  runs can give you a broken backup.
+
+  ```bash
+  docker stop cindertick
+  tar czf cindertick-backup.tgz data .env     # as root
+  docker start cindertick
+  ```
+
+  `data/` holds your settings and activity log. Add `tailscale-state` to the list to also keep the device's
+  Tailscale login. The archive contains your API keys, so store it somewhere private.
+  You can also back up the whole CT/VM with Proxmox Backup.
 
 ## Going live (real money)
 
@@ -173,6 +191,7 @@ On your phone, open that URL with the Tailscale app connected. Log in with the p
 2. Generate **live** API keys in Alpaca.
 3. In `.env`, put in the live keys and set `ALPACA_PAPER=false` and `ALLOW_LIVE_TRADING=true`.
 4. Restart: `bash deploy/install.sh`. The header badge turns into a red pulsing **LIVE** badge.
+5. Auto-trading is paused, because this is a different account. Check your settings, then switch it on in the app.
 
 If only `ALPACA_PAPER=false` is set, the bot refuses to connect.
 

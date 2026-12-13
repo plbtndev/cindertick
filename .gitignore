@@ -2,6 +2,8 @@
 .env
 data/
 data-demo/
+tailscale-state/
+.deploy-mode
 *.db
 *.db-wal
 *.db-shm

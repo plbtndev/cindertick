@@ -6,22 +6,26 @@ services:
     image: tailscale/tailscale:stable
     container_name: cindertick-tailscale
     hostname: ${TS_HOSTNAME:-cindertick}
+    # Not root, no capabilities: userspace networking needs neither.
+    # deploy/install.sh gives this uid ownership of ./tailscale-state.
+    user: "1000:1000"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     environment:
-      - TS_AUTHKEY=${TS_AUTHKEY:?Set TS_AUTHKEY in .env}
+      # Needed only until the device has joined; after that you can blank it in .env.
+      - TS_AUTHKEY=${TS_AUTHKEY:-}
+      - TS_AUTH_ONCE=true
       - TS_HOSTNAME=${TS_HOSTNAME:-cindertick}
       - TS_STATE_DIR=/var/lib/tailscale
+      - TS_SOCKET=/tmp/tailscaled.sock
       - TS_SERVE_CONFIG=/config/serve.json
       # Userspace networking: no /dev/net/tun or NET_ADMIN needed, so it works
       # unchanged inside an unprivileged Proxmox LXC.
       - TS_USERSPACE=true
     volumes:
-      - tailscale-state:/var/lib/tailscale
+      - ./tailscale-state:/var/lib/tailscale
       - ./deploy/tailscale:/config:ro
     restart: unless-stopped
-    # Uncomment to ALSO expose the UI on your LAN at http://<host-ip>:8000
-    # (then set COOKIE_SECURE=false in .env, since LAN access is plain HTTP).
-    # ports:
-    #   - "8000:8000"
 
   bot:
     build: .
@@ -42,6 +46,3 @@ services:
     logging:
       driver: json-file
       options: { max-size: "10m", max-file: "3" }
-
-volumes:
-  tailscale-state:

@@ -3,6 +3,8 @@
 .env
 data
 data-demo
+tailscale-state
+.deploy-mode
 tests
 test-results
 playwright-report

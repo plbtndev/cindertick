@@ -11,6 +11,9 @@ services:
     environment:
       - DATA_DIR=/data
       - COOKIE_SECURE=${COOKIE_SECURE:-true}
+      # `tailscale serve` on the host reaches us through Docker's gateway address, which
+      # varies. Trusting any sender is safe here: the port below is localhost-only.
+      - FORWARDED_ALLOW_IPS=*
     ports:
       - "127.0.0.1:8000:8000"
     volumes:

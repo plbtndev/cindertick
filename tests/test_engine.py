@@ -977,15 +977,16 @@ def test_shares_bought_at_the_last_moment_are_not_sold(make_engine):
     assert "were not sold" in eng.state["unprotected"]["AAA"]
 
 
-@pytest.mark.parametrize("fails", [False, True])
-def test_strategy_exit_also_sells_what_a_buy_still_delivers(make_engine, fails):
+@pytest.mark.parametrize("fails, selling", [(False, False), (True, False), (True, True)])
+def test_strategy_exit_also_sells_what_a_buy_still_delivers(make_engine, fails, selling):
     b, eng, store = partial(make_engine, age=5)
     b.series["AAA"] = SELL_SERIES
     if fails:
-        b.exit_position = lambda s, only: (_ for _ in ()).throw(ExitFailed("put back", unprotected=False))
+        b.exit_position = lambda s, only: (_ for _ in ()).throw(ExitFailed("put back", unprotected=False, selling=selling))
     eng.cycle()
     intent = next(iter(store.get_json("pending_orders").values()))
-    assert bool(intent.get("flatten")) is not fails  # after a failure the strategy decides again
+    # if nothing was sold, the strategy decides again; a sale that has begun is finished
+    assert bool(intent.get("flatten")) is (not fails or selling)
 
 
 def test_old_close_all_dialog_does_not_pause_another_account(make_engine):

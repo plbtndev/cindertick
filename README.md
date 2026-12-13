@@ -60,9 +60,9 @@ It runs in one Docker container, on a Proxmox LXC or VM.
   - The UI is reachable only through your tailnet.
   - If the API keys change to another Alpaca account (paper to live, for example), auto-trading pauses itself.
     Cooldowns, the daily halt and unfinished orders are kept separately for each account.
-    The bot can only look after the account whose keys it has. **Before you change the keys**, pause it, wait until the
-    app shows no warnings, and check at Alpaca that no buy is open and every position has the stop-loss you want. If
-    something was unfinished, the Activity tab says so after the change; put the old keys back to let the bot finish.
+    The bot can only look after the account whose keys it has. **Before you change the keys**, pause it, wait a
+    few minutes until the app shows no warnings, and check at Alpaca: no buy is open, no market sell is waiting, and
+    every position has the stop-loss you want. If something was unfinished, the Activity tab says so after the change; put the old keys back to let the bot finish.
 
 ### Things to know
 

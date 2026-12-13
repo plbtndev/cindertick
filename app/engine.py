@@ -703,8 +703,9 @@ class Engine:
                         self._flatten_buys(sym)
                         try:
                             order = self._exit(b, sym)
-                        except ExitFailed:  # the next cycle decides again
-                            self.store.set_json("pending_orders", before)
+                        except ExitFailed as e:
+                            if not e.selling:  # nothing was sold: the next cycle decides again
+                                self.store.set_json("pending_orders", before)
                             raise
                         self._set_cooldown(sym)
                     if order.get("status") == "no_position":

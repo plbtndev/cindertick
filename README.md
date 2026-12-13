@@ -14,6 +14,8 @@ It runs in one Docker container, on a Proxmox LXC or VM.
   - **Buy signal**, no position held: it places a market buy with a stop-loss and a take-profit attached. Alpaca
     holds both, so they still work if this server is down. **If you set stop-loss to 0, there is no stop**, and
     nothing limits the loss on that position while the server is down.
+  - If a buy is only partly filled after a minute, the bot cancels the rest and places the stop-loss and take-profit
+    for the shares it got. Alpaca would otherwise leave them without a stop until the whole order fills.
   - No trade in the last 15 minutes on your data feed means no current price, so the bot skips that buy.
   - **Sell signal**, position held: it cancels that symbol's bracket legs and sells the position.
 - **Strategies** (you choose one and tune it from the app):
@@ -44,6 +46,7 @@ It runs in one Docker container, on a Proxmox LXC or VM.
   - Password login.
   - The UI is reachable only through your tailnet.
   - If the API keys change to another Alpaca account (paper to live, for example), auto-trading pauses itself.
+    Cooldowns, the daily halt and unfinished orders are kept separately for each account.
 
 ### Things to know
 
@@ -177,7 +180,8 @@ On your phone, open that URL with the Tailscale app connected. Log in with the p
 
   ```bash
   docker stop cindertick
-  tar czf cindertick-backup.tgz data .env     # as root
+  # as root. umask 077 makes the archive readable by root only.
+  (umask 077; rm -f cindertick-backup.tgz; tar czf cindertick-backup.tgz data .env)
   docker start cindertick
   ```
 

@@ -152,13 +152,14 @@ class Engine:
     # ------------------------------------------------- switch and user actions
     @property
     def stop_epoch(self) -> int:
-        return self._stop_epoch
+        with self._switch_lock:  # not while a stop is only half done
+            return self._stop_epoch
 
     def set_enabled(self, enabled: bool, epoch: Optional[int] = None) -> bool:
         """False if trading was paused but an order is still being sent. `epoch` is
         `stop_epoch` from when the user asked to enable: any stop since then wins."""
         if enabled:
-            epoch = self._stop_epoch if epoch is None else epoch
+            epoch = self.stop_epoch if epoch is None else epoch
             if not self.verify_account(self.broker.account()):
                 raise Conflict("The Alpaca account has changed. Check it, then confirm again.")
             with self._switch_lock:
@@ -287,8 +288,8 @@ class Engine:
 
     def _set_unprotected(self, value: dict[str, str]) -> None:
         if value != self.state["unprotected"]:
+            self.store.set_json("unprotected", value)  # first: if it fails, the next try saves it
             self.state["unprotected"] = value
-            self.store.set_json("unprotected", value)
 
     def refresh_unprotected(self, b: Any) -> None:
         """Drop warnings for positions that are gone or fully covered by a stop again.
@@ -383,7 +384,8 @@ class Engine:
         ]
 
     def release_buy(self, client_id: str) -> None:
-        """The user has checked that the buy or its missing shares aren't at Alpaca."""
+        """The user has checked that the buy or its missing shares aren't at Alpaca.
+        Shares that are there are still followed, until they are sold or covered."""
         b = self.broker
         self.ensure_account()
         with self._trade_lock:
@@ -391,17 +393,19 @@ class Engine:
             if intent is None or not intent.get("missing"):
                 raise Conflict("The bot is following this order again. Nothing to release.")
             order = b.find_order(client_id)
+            found = "Alpaca has this order or its shares after all. The bot is following it."
+            if order and order["status"] not in ENDED:
+                raise Conflict(found)
             position = next((p for p in b.positions() if p["symbol"] == intent["symbol"]), None)
-            if order and (
-                order["status"] not in ENDED
-                or (position and position["qty"] >= (order["filled_qty"] or 0) - b.sold_from(order))
-            ):
-                raise Conflict("Alpaca has this order or its shares after all. The bot is following it.")
-            if position and intent.get("sl") is not None:
-                self._track_close(intent["symbol"])  # what is there must have a stop-loss
-            self._save_intent(client_id, None)
+            lost = 0.0
+            if order and position:
+                lost = (order["filled_qty"] or 0) - b.sold_from(order) - position["qty"]
+                if lost <= intent.get("lost", 0):
+                    raise Conflict(found)
+            self._save_intent(client_id, {**intent, "lost": lost, "missing": None} if lost else None)
+            what = f"{lost:g} missing shares of a buy of" if lost else "Buy order for"
             self.store.log(
-                "system", f"Buy order for {intent['symbol']} released: not at Alpaca", level="warn", symbol=intent["symbol"]
+                "system", f"{what} {intent['symbol']} released: not at Alpaca", level="warn", symbol=intent["symbol"]
             )
 
     def settle(self) -> None:
@@ -494,11 +498,16 @@ class Engine:
         if filled:
             position = next((p for p in b.positions() if p["symbol"] == sym), None)
             # Of these shares, how many are still held? They may be sold already, or the
-            # position list may not show them yet. Completely filled and held: nothing to do.
-            left = filled if position and not flatten and filled >= intent["qty"] else filled - b.sold_from(order)
+            # position list may not show them yet.
+            left = filled - b.sold_from(order) - intent.get("lost", 0)
+            if left <= 0 and position is None:
+                # Alpaca doesn't say whose shares were sold. If you sold others, ours may
+                # still show up, so look again before letting go.
+                note(gone=intent.get("gone") or time.time())
+                if time.time() - intent["gone"] < PARTIAL_FILL_SECONDS:
+                    return "open"
             if left <= 0:
-                # Alpaca doesn't say whose shares were sold. If some are still held, make
-                # sure that they are covered before we stop looking.
+                # The same when some are still held: make sure that they are covered.
                 if position and (flatten or intent["sl"] is not None):
                     self._track_close(sym)
                 self._save_intent(client_id, None)
@@ -507,21 +516,21 @@ class Engine:
                 note(missing=intent.get("missing") or time.time())
                 return "open"
             # Fewer than that: do what we can with those, and keep following the rest.
-            short = (flatten or filled < intent["qty"]) and position["qty"] < left
+            short = position["qty"] < left
         note(missing=(intent.get("missing") or time.time()) if short else None)
         # From here on, if something fails the intent stays and the next pass tries again.
         if filled and flatten:
             if sym not in b.unclosed():
                 self._track_close(sym)  # everything that is held is being sold already
-            elif position["qty"] > left:
-                # You hold more than the late buy, so closing the position would sell shares
-                # that aren't ours to sell. Protect ours and leave the rest to the user.
+            elif position["qty"] > left or b.bought_since(order):
+                # Shares you bought yourself are or may be among them, and nobody asked us
+                # to sell those. Protect as many as came late and leave the rest to the user.
                 if filled < intent["qty"] and not b.protect(sym, left, intent["tp"], intent["sl"], client_id):
                     return "open"
                 self._flag_intent(
                     client_id,
-                    f"{sym}: {left:g} shares from a buy that arrived after Close all were not sold, because you hold "
-                    "more than that now. Sell them yourself, or give the whole position a stop-loss.",
+                    f"{sym}: {left:g} shares from a buy that arrived after you closed it were not sold, because you "
+                    "may hold others as well. Sell them yourself, or give the whole position a stop-loss.",
                     True,
                 )
             else:
@@ -572,7 +581,7 @@ class Engine:
         """One evaluation pass. `dry_run=True` never trades, whatever the switch says."""
         # Read before anything else: whatever stops trading after this line ends this
         # cycle for good, even if trading is switched on again meanwhile.
-        epoch = self._stop_epoch
+        epoch = self.stop_epoch
         if not self._cycle_lock.acquire(blocking=False):
             return {"skipped": "a cycle is already running"}
         self.state["busy"] = True
@@ -667,7 +676,13 @@ class Engine:
                         if not still_on():
                             rec["note"] = "Paused before this exit was sent"
                             continue
-                        order = self._exit(b, sym)
+                        before = self._intents()
+                        self._flatten_buys(sym)
+                        try:
+                            order = self._exit(b, sym)
+                        except ExitFailed:  # the next cycle decides again
+                            self.store.set_json("pending_orders", before)
+                            raise
                         self._set_cooldown(sym)
                     if order.get("status") == "no_position":
                         rec["note"] = "Already closed"

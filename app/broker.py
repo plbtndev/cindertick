@@ -315,10 +315,18 @@ class Broker:
         if position and closing and self._remaining(closing) >= abs(position["qty"] or 0):
             return closing[0]  # already being closed: don't cancel that and start over
         buys = [o for o in orders if o["side"] == "buy"]
+        rest = [o for o in orders if o not in buys]
         self._cancel(buys)
-        if buys:
-            self._wait_for_buys(symbol)  # while the stop-loss is still in place
-        self._cancel([o for o in orders if o not in buys])
+        if buys and not self._wait_for_buys(symbol):
+            # More shares may arrive after the sale. If what is held has a stop-loss, keep
+            # it and stop here; without one, selling now is the safer choice.
+            if position and self._covers(rest, position, need_stop=True):
+                raise ExitFailed(
+                    f"Could not close {symbol} yet: a buy order is still being cancelled. "
+                    "Its stop-loss is still in place. Try again in a moment.",
+                    unprotected=False,
+                )
+        self._cancel(rest)
         return self._close_or_protect(symbol, orders)
 
     def close_all(self) -> dict:
@@ -342,7 +350,7 @@ class Broker:
             self.trading.cancel_orders()
         except Exception:  # noqa: BLE001
             pass  # whatever is left is reported below
-        self._wait_for_buys()
+        self._wait_for_buys()  # the panic button sells either way; late shares are sold after
         try:
             for r in self.trading.close_all_positions(cancel_orders=True) or []:
                 if r.symbol and r.status is not None and 200 <= r.status < 300:
@@ -453,7 +461,11 @@ class Broker:
         placed = datetime.fromisoformat(buy["submitted_at"])
         ended = datetime.fromisoformat(buy["ended_at"]) if buy["ended_at"] else None
         parent = self.trading.get_order_by_id(buy["id"], filter=GetOrderByIdRequest(nested=True))
-        own = {str(leg.id) for leg in parent.legs or []}
+        own, stack = set(), list(parent.legs or [])
+        while stack:  # a stop-loss can be listed under its take-profit
+            leg = stack.pop()
+            own.add(str(leg.id))
+            stack.extend(leg.legs or [])
         req = GetOrdersRequest(
             status=QueryOrderStatus.ALL,
             limit=500,
@@ -467,6 +479,19 @@ class Broker:
             for o in self.trading.get_orders(filter=req)
             if str(o.id) in own or (ended and o.submitted_at and o.submitted_at > ended)
         )
+
+    def bought_since(self, buy: dict) -> bool:
+        """Has any other buy of this symbol filled since this one was placed? Then the
+        shares held now may not be this buy's."""
+        req = GetOrdersRequest(
+            status=QueryOrderStatus.ALL, limit=500, nested=False, symbols=[buy["symbol"]], side=OrderSide.BUY
+        )
+        placed = datetime.fromisoformat(buy["submitted_at"])
+        for o in map(self._order, self.trading.get_orders(filter=req)):
+            if o["id"] != buy["id"] and o["filled_qty"]:
+                if o["ended_at"] is None or datetime.fromisoformat(o["ended_at"]) >= placed:
+                    return True
+        return False
 
     def exposed(self) -> set[str]:
         """Held symbols with shares that are neither being sold nor covered by a stop."""
@@ -491,16 +516,17 @@ class Broker:
             except Exception:  # noqa: BLE001
                 pass  # already filled/cancelled, or the close that follows will fail and recover
 
-    def _wait_for_buys(self, symbol: Optional[str] = None) -> None:
+    def _wait_for_buys(self, symbol: Optional[str] = None) -> bool:
         """Give cancelled buys a moment to end, so that a sale placed after this includes
-        their last share. Never blocks the sale: late shares are dealt with afterwards."""
+        their last share. False if that couldn't be confirmed."""
         try:
             for _ in range(CLOSE_ATTEMPTS):
                 if not any(o["side"] == "buy" for o in self._open_orders_with_legs(symbol)):
-                    return
+                    return True
                 time.sleep(CLOSE_RETRY_SECONDS)
         except Exception:  # noqa: BLE001
             pass
+        return False
 
     def _open_orders_with_legs(self, symbol: Optional[str] = None) -> list[dict]:
         """Open orders including nested legs: a bracket's stop-loss waits in the

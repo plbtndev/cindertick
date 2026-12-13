@@ -377,6 +377,45 @@ def test_exit_waits_for_a_pending_buy_before_it_touches_the_stop(b):
     assert log[:3] == ["buy", "still there", "gone"] and sorted(log[3:5]) == ["sl", "tp"] and log[5] == "sell"
 
 
+@pytest.mark.parametrize("has_stop", [True, False])
+@pytest.mark.parametrize("lookup_fails", [True, False])
+def test_exit_keeps_the_stop_while_a_buy_cannot_be_ended(b, has_stop, lookup_fails):
+    t = b.trading
+    t.open = [order(id="buy", side="buy", type="market", qty="5"), *(BRACKET if has_stop else [])]
+    cancel, get_orders = t.cancel_order_by_id, t.get_orders
+
+    def stuck(oid):
+        t.cancelled.append(oid) if oid == "buy" else cancel(oid)
+        if oid == "buy" and lookup_fails:
+            t.get_orders = lambda filter: (_ for _ in ()).throw(requests.ReadTimeout())
+
+    t.cancel_order_by_id = stuck
+    if has_stop:
+        with pytest.raises(ExitFailed) as e:
+            b.exit_position("AAA")
+        assert e.value.unprotected is False and t.cancelled == ["buy"]
+    else:
+        assert b.exit_position("AAA")["id"] == "mkt"  # nothing protects it: sell now
+
+
+@pytest.mark.parametrize(
+    "other, expected",
+    [
+        (dict(filled_qty="5", hours=1), True),
+        (dict(filled_qty="5", hours=-1), False),  # from before our buy
+        (dict(filled_qty="5", hours=None), True),  # still filling
+        (dict(filled_qty=None, hours=1), False),
+        (dict(filled_qty="5", hours=1, id="b1"), False),  # our own
+    ],
+)
+def test_bought_since(b, other, expected):
+    t0 = datetime(2026, 1, 5, 15, tzinfo=timezone.utc)
+    hours = other.pop("hours")
+    ended = None if hours is None else t0 + timedelta(hours=hours)
+    b.trading.open = [order(**{"id": "u", "side": "buy", "filled_at": ended, **other})]
+    assert b.bought_since({"id": "b1", "symbol": "AAA", "submitted_at": t0.isoformat()}) is expected
+
+
 def test_exit_does_not_cancel_a_close_that_is_already_waiting(b):
     b.trading.open = [order(id="mkt", type="market", qty="10")]
     assert b.exit_position("AAA")["id"] == "mkt" and b.trading.cancelled == []
@@ -457,7 +496,7 @@ def test_sold_from_counts_only_sales_of_this_buy(b):
             sell("unfilled", 66, None),
         ]
 
-    b.trading.get_orders, b.trading.legs = get_orders, [order(id="own-leg")]
+    b.trading.get_orders, b.trading.legs = get_orders, [order(id="tp", legs=[order(id="own-leg")])]
     buy = order(id="b1", side="buy", submitted_at=t0, canceled_at=t0 + timedelta(seconds=60))
     assert b.sold_from(b._order(buy)) == 4.5
     buy.canceled_at = None  # no end known: only its own exits are certain

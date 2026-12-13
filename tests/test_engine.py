@@ -40,7 +40,7 @@ class FakeBroker:
         self.protected, self.stops = [], set()
         # idle: no order closes all of it; selling: an order sells what the stop doesn't cover
         self.sold, self.idle, self.selling = {}, set(), set()
-        self.blocked = {}
+        self.blocked, self.user_bought = {}, False
 
     def clock(self):
         return {"is_open": self.is_open, "timestamp": f"{self.day}T10:00:00-05:00"}
@@ -64,6 +64,9 @@ class FakeBroker:
 
     def sold_from(self, buy):
         return self.sold.get(buy["symbol"], 0)
+
+    def bought_since(self, buy):
+        return self.user_bought
 
     def unclosed(self):
         return self.idle
@@ -206,7 +209,7 @@ def test_daily_loss_halts_entries_but_allows_exits(make_engine):
     assert any(e["kind"] == "risk" for e in store.events())
 
 
-def test_cooldown_blocks_reentry(make_engine):
+def test_cooldown_blocks_reentry(make_engine, monkeypatch):
     b = FakeBroker({"AAA": BUY_SERIES})
     eng, _ = make_engine(b, cooldown_minutes=60)
     eng.cycle()
@@ -215,6 +218,9 @@ def test_cooldown_blocks_reentry(make_engine):
     eng.cycle()  # filled, but not in the position list yet: still counts as a position
     assert b.bought == [] and "pending" in eng.signals["AAA"]["note"]
     b.sold["AAA"] = 10_000  # its take-profit has sold everything again
+    eng.cycle()
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now + 61)
     eng.cycle()
     eng.cycle()
     assert b.bought == []
@@ -374,7 +380,7 @@ def test_uncertain_buy_is_settled_when_alpaca_has_it(make_engine):
     eng, store = make_engine(b)
     eng.cycle()
     b.known_orders[ids[0]] = known("AAA", 555)
-    b._positions = [pos("AAA")]
+    b._positions = [pos("AAA", 555)]
     eng.cycle()
     assert store.get_json("pending_orders") == {} and len(ids) == 1
     assert any("confirmed" in e["message"] for e in store.events(kinds=["trade"]))
@@ -634,7 +640,7 @@ def test_fill_settled_between_cycles_keeps_its_slot(make_engine):
     eng.settle()  # filled, but the position list is behind
     eng.cycle()
     assert [x[0] for x in b.bought] == ["AAA"] and pending(store) == ["AAA"]
-    b._positions = [pos("AAA")]
+    b._positions = [pos("AAA", b.bought[0][1])]
     eng.settle()
     eng.cycle()
     assert [x[0] for x in b.bought] == ["AAA"] and pending(store) == []
@@ -857,6 +863,105 @@ def test_trading_cannot_be_enabled_while_close_all_runs(make_engine):
     assert eng.set_enabled(True) is True  # possible again, also after a failure
 
 
+def test_a_smaller_position_does_not_settle_a_filled_buy(make_engine):
+    b = FakeBroker({"AAA": BUY_SERIES})
+    eng, store = make_engine(b)
+    eng.cycle()
+    filled = b.bought[0][1]
+    b._positions = [pos("AAA", 1)]  # bought by hand; ours aren't listed yet
+    eng.settle()
+    assert pending(store) == ["AAA"] and b.protected == []  # its own bracket protects it
+    b._positions = [pos("AAA", filled + 1)]
+    eng.settle()
+    assert pending(store) == []
+
+
+def test_sold_shares_are_looked_for_again_before_letting_go(make_engine):
+    b, eng, store = partial(make_engine, age=120)
+    b.sold["AAA"], b._positions = 10, []  # ours, or others you had
+    eng.settle()
+    assert pending(store) == ["AAA"]
+    b._positions, b.idle = [pos("AAA", 10)], {"AAA"}  # it was others: ours show up
+    eng.settle()
+    eng.settle()
+    assert pending(store) == [] and "AAA" in eng.state["unprotected"]
+
+
+def test_sold_partial_fill_is_settled_after_a_while(make_engine, monkeypatch):
+    b, eng, store = partial(make_engine, age=120)
+    b.sold["AAA"], b._positions = 10, []
+    eng.settle()
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now + 61)
+    eng.settle()
+    assert pending(store) == [] and eng.unknown_buys() == []
+
+
+def test_warning_that_could_not_be_saved_is_saved_next_time(make_engine):
+    b = FakeBroker({"AAA": FLAT})
+    eng, store = make_engine(b)
+    save, store.set_json = store.set_json, lambda *a: (_ for _ in ()).throw(OSError("disk full"))
+    with pytest.raises(OSError):
+        eng._set_unprotected({"AAA": "no stop"})
+    store.set_json = save
+    eng._set_unprotected({"AAA": "no stop"})
+    assert store.get_json("unprotected") == {"AAA": "no stop"}
+
+
+def test_cycle_cannot_start_halfway_through_a_stop(make_engine):
+    """It would count as newer than the stop, and trade if you switch on again."""
+    b = FakeBroker({"AAA": BUY_SERIES})
+    eng, store = make_engine(b)
+    update, cycles = store.update_bot_settings, []
+
+    def slow_write(**changes):
+        if not cycles:
+            cycles.append(threading.Thread(target=eng.cycle))
+            cycles[0].start()
+            time.sleep(0.2)
+            assert eng.state["busy"] is False  # waiting for the stop to finish
+        return update(**changes)
+
+    store.update_bot_settings = slow_write
+    eng.set_enabled(False)
+    cycles[0].join(5)
+    assert b.bought == [] and eng.state["last_run"]
+
+
+def test_giving_up_on_missing_shares_does_not_cancel_the_sale_of_the_others(make_engine):
+    b, eng, store = partial(make_engine, age=5)
+    eng.close_all()
+    b._positions, b.idle = [pos("AAA", 4)], {"AAA"}
+    eng.settle()
+    age_intents(store, 300)
+    eng.release_buy(eng.unknown_buys()[0]["id"])
+    b.exited.clear()
+    eng.settle()
+    assert b.exited == ["AAA"] and pending(store) == []
+
+
+def test_shares_the_user_bought_since_are_never_sold(make_engine):
+    """Ours were sold before the buy ended, and the same number was bought by hand."""
+    b, eng, store = partial(make_engine, age=5)
+    eng.close_position("AAA")
+    b.exited.clear()
+    b.user_bought, b.idle = True, {"AAA"}
+    eng.settle()
+    assert b.exited == [] and len(b.protected) == 1
+    assert "were not sold" in eng.state["unprotected"]["AAA"] and pending(store) == []
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_strategy_exit_also_sells_what_a_buy_still_delivers(make_engine, fails):
+    b, eng, store = partial(make_engine, age=5)
+    b.series["AAA"] = SELL_SERIES
+    if fails:
+        b.exit_position = lambda s: (_ for _ in ()).throw(ExitFailed("put back", unprotected=False))
+    eng.cycle()
+    intent = next(iter(store.get_json("pending_orders").values()))
+    assert bool(intent.get("flatten")) is not fails  # after a failure the strategy decides again
+
+
 # ------------------------------------------------------- account changes
 def test_new_account_never_touches_the_old_ones_state(make_engine):
     b = FakeBroker({"AAA": FLAT}, positions=[pos("AAA")])
@@ -961,7 +1066,7 @@ def test_partial_fill_is_followed_until_all_its_shares_show_up(make_engine):
 
 
 def test_only_the_user_can_give_up_on_missing_shares(make_engine):
-    b, eng, store = partial(make_engine, age=120)
+    b, eng, store = partial(make_engine, age=120, stop_loss_pct=2, take_profit_pct=4)
     b._positions = [pos("AAA", 4)]  # late, or you sold some while it was still buying
     eng.settle()
     assert eng.unknown_buys() == []
@@ -973,11 +1078,14 @@ def test_only_the_user_can_give_up_on_missing_shares(make_engine):
     with pytest.raises(Conflict):
         eng.release_buy(cid)
     b._positions, b.idle = [pos("AAA", 4)], {"AAA"}
+    b.protected.clear()
     eng.release_buy(cid)
-    assert pending(store) == [] and eng._unsettled()  # the four must still have a stop
+    with pytest.raises(Conflict):
+        eng.release_buy(cid)
+    eng.settle()  # the four are still seen to
+    assert b.protected == [("AAA", 4, 9.36, 8.82)] and pending(store) == []
     eng.settle()
-    eng.settle()
-    assert "AAA" in eng.state["unprotected"]
+    assert "AAA" in eng.state["unprotected"]  # placing it didn't help
 
 
 def test_failed_lookups_do_not_hide_a_partial_fill(make_engine):
@@ -1048,7 +1156,7 @@ def test_stop_counts_before_the_switch_can_be_turned_back_on(make_engine):
     before, seen, update = eng.stop_epoch, [], store.update_bot_settings
 
     def watch(**changes):
-        seen.append((changes["enabled"], eng.stop_epoch, eng._switch_lock.locked()))
+        seen.append((changes["enabled"], eng._stop_epoch, eng._switch_lock.locked()))
         return update(**changes)
 
     store.update_bot_settings = watch

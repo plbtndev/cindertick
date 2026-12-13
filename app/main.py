@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import mimetypes
 import time
@@ -15,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 
 from .auth import COOKIE, Auth
-from .broker import TIMEFRAMES
+from .broker import TIMEFRAMES, ExitFailed
 from .config import get_settings
 from .engine import Engine
 from .store import BotSettings, Store
@@ -43,6 +44,11 @@ async def lifespan(_: FastAPI):
     else:
         log.info("Connected to Alpaca (%s trading)", "LIVE" if cfg.live else "paper")
     store.log("system", f"Bot started ({'LIVE' if cfg.live else 'paper'} mode)")
+    if not err:
+        try:  # best effort: every cycle checks again before it trades
+            engine.verify_account(await asyncio.to_thread(engine.broker.account))
+        except Exception as e:  # noqa: BLE001
+            log.warning("Could not check the Alpaca account: %s", e)
     await engine.start()
     yield
     await engine.stop()
@@ -92,12 +98,10 @@ def session(request: Request):
 
 
 @app.post("/api/login")
-def login(body: LoginBody, response: Response):
+def login(body: LoginBody, request: Request, response: Response):
     if not auth.configured:
         raise HTTPException(status_code=503, detail="APP_PASSWORD is not set on the server")
-    if auth.locked_out():
-        raise HTTPException(status_code=429, detail="Too many attempts — try again in a few minutes")
-    if not auth.check_password(body.password):
+    if not auth.check_password(body.password, request.client.host if request.client else "unknown"):
         time.sleep(1)
         raise HTTPException(status_code=401, detail="Wrong password")
     response.set_cookie(
@@ -148,7 +152,11 @@ def account():
 
 @app.get("/api/positions", dependencies=[Authed])
 def positions():
-    return broker().positions()
+    b = broker()
+    out = b.positions()
+    if engine.state["unprotected"]:
+        engine.refresh_unprotected({p["symbol"] for p in out}, b.orders(status="open", limit=500))
+    return out
 
 
 @app.get("/api/orders", dependencies=[Authed])
@@ -192,13 +200,11 @@ def get_bot_settings():
 
 @app.put("/api/settings", dependencies=[Authed])
 def put_bot_settings(body: dict[str, Any]):
-    current = store.bot_settings().model_dump()
-    current.update({k: v for k, v in body.items() if k in BotSettings.model_fields and k != "enabled"})
+    changes = {k: v for k, v in body.items() if k in BotSettings.model_fields and k != "enabled"}
     try:
-        new = BotSettings.model_validate(current)
+        new = store.update_bot_settings(**changes)
     except ValidationError as e:
         raise HTTPException(422, "; ".join(f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors()))
-    store.save_bot_settings(new)
     store.log("settings", "Settings updated")
     engine.poke()
     return {"settings": new.model_dump()}
@@ -214,25 +220,32 @@ def enable_bot(body: EnableBody):
         err = engine.broker_error()
         if err:
             raise HTTPException(503, err)
-    s = store.bot_settings()
-    s.enabled = body.enabled
-    store.save_bot_settings(s)
+    engine.set_enabled(body.enabled)
     store.log("system", "Auto-trading ENABLED" if body.enabled else "Auto-trading paused", level="warn" if body.enabled else "info")
     engine.poke()
-    return {"enabled": s.enabled}
+    return {"enabled": store.bot_settings().enabled}
+
+
+class RunBody(BaseModel):
+    dry_run: bool = True  # trading has to be asked for
 
 
 @app.post("/api/bot/run", dependencies=[Authed])
-async def run_now():
+async def run_now(body: RunBody):
     broker()
-    return await engine.run_cycle(manual=True)
+    return await engine.run_cycle(manual=True, dry_run=body.dry_run)
 
 
 # ------------------------------------------------------------------ actions
 @app.post("/api/positions/{symbol}/close", dependencies=[Authed])
 def close_position(symbol: str):
     symbol = symbol.upper()
-    order = broker().exit_position(symbol)
+    broker()
+    try:
+        order = engine.close_position(symbol)
+    except ExitFailed as e:
+        store.log("error", str(e), level="error", symbol=symbol)
+        raise HTTPException(502, str(e))
     store.log("trade", f"Manual close {symbol}", symbol=symbol, data=order)
     return order
 
@@ -240,13 +253,24 @@ def close_position(symbol: str):
 @app.post("/api/positions/close-all", dependencies=[Authed])
 def close_all():
     """Panic button: pause the bot, cancel all orders, flatten everything."""
-    s = store.bot_settings()
-    s.enabled = False
-    store.save_bot_settings(s)
-    engine.poke()
-    n = broker().close_all()
-    store.log("trade", f"Manual CLOSE ALL — {n} positions liquidated, auto-trading paused", level="warn")
-    return {"closed": n}
+    try:
+        result = engine.close_all()
+    except Exception as e:  # noqa: BLE001
+        msg = f"CLOSE ALL could not be confirmed: {e}. Auto-trading is paused; check your positions in Alpaca."
+        store.log("error", msg, level="error")
+        raise HTTPException(502, msg)
+    finally:
+        engine.poke()
+    n = len(result["submitted"])
+    store.log(
+        "trade",
+        f"Manual CLOSE ALL — {n} closing order{'s' * (n != 1)} sent, auto-trading paused",
+        level="warn",
+        data=result,
+    )
+    for symbol, why in result["failed"].items():
+        store.log("error", f"CLOSE ALL: {symbol} — {why}", level="error", symbol=symbol)
+    return result
 
 
 @app.delete("/api/orders/{order_id}", dependencies=[Authed])

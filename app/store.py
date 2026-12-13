@@ -61,7 +61,7 @@ class Store:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(str(path), check_same_thread=False)
         self._db.row_factory = sqlite3.Row
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         with self._lock:
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.executescript(
@@ -93,6 +93,14 @@ class Store:
 
     def save_bot_settings(self, s: BotSettings) -> None:
         self._set("bot_settings", s.model_dump_json())
+
+    def update_bot_settings(self, **changes: Any) -> BotSettings:
+        """Change some settings and keep the rest. The read and the write happen under
+        one lock, so saving settings can't undo a pause that lands in between."""
+        with self._lock:
+            new = BotSettings.model_validate({**self.bot_settings().model_dump(), **changes})
+            self.save_bot_settings(new)
+            return new
 
     def get_json(self, key: str, default: Any = None) -> Any:
         raw = self._get(key)

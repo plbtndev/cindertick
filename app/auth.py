@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import threading
 import time
 from collections import deque
 
 from fastapi import HTTPException, Request
 
 COOKIE = "cindertick_session"
+MAX_FAILURES = 10
+FAILURE_WINDOW = 300  # seconds
+MAX_SOURCES = 1000  # addresses remembered at once
 
 
 class Auth:
@@ -18,7 +22,9 @@ class Auth:
         self.secret = secret.encode()
         self.max_age = days * 86400
         self.secure = secure
-        self._failures: deque[float] = deque()
+        # Per client address, so one device guessing can't lock out the owner's.
+        self._failures: dict[str, deque[float]] = {}
+        self._lock = threading.Lock()
         # Changing APP_PASSWORD invalidates existing sessions.
         self._pw_tag = hashlib.sha256(password.encode()).hexdigest()[:16]
 
@@ -44,16 +50,24 @@ class Auth:
             return False
         return expires > time.time() and hmac.compare_digest(sig, self._sig(expires))
 
-    def locked_out(self) -> bool:
-        now = time.time()
-        while self._failures and self._failures[0] < now - 300:
-            self._failures.popleft()
-        return len(self._failures) >= 10
-
-    def check_password(self, attempt: str) -> bool:
-        ok = self.configured and hmac.compare_digest(attempt.encode(), self.password.encode())
-        if not ok:
-            self._failures.append(time.time())
+    def check_password(self, attempt: str, source: str) -> bool:
+        """Raises 429 once `source` has failed too often. Checking and counting happen
+        under one lock so parallel guesses can't slip past the limit."""
+        with self._lock:
+            now = time.time()
+            failures = self._failures.pop(source, deque())
+            while failures and failures[0] < now - FAILURE_WINDOW:
+                failures.popleft()
+            locked = len(failures) >= MAX_FAILURES
+            ok = not locked and self.configured and hmac.compare_digest(attempt.encode(), self.password.encode())
+            if not ok:
+                if not locked:
+                    failures.append(now)
+                self._failures[source] = failures  # re-inserted last = most recent
+                while len(self._failures) > MAX_SOURCES:
+                    self._failures.pop(next(iter(self._failures)))
+        if locked:
+            raise HTTPException(status_code=429, detail="Too many attempts — try again in a few minutes")
         return ok
 
     def require(self, request: Request) -> None:

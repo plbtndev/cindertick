@@ -1,2 +1,188 @@
-# cindertick
-Self-hosted Alpaca trading bot with a mobile web app, deployed on Proxmox over Tailscale
+# Alpaca Trading Bot — "Ledger"
+
+A self-hosted bot that trades US stocks on [Alpaca](https://alpaca.markets) automatically, with a
+mobile web app you reach from anywhere over [Tailscale](https://tailscale.com).
+It runs in one Docker container, on a Proxmox LXC or VM.
+
+> **It starts in paper trading (fake money).** Run it on paper for weeks before you even think about
+> live trading. Automated trading can lose money quickly, and nothing here is financial advice.
+
+## What it does
+
+- **The trading loop.** Every *N* minutes during market hours, the bot evaluates a strategy on each symbol in your
+  watchlist, using only closed bars.
+  - **Buy signal**, no position held: it places a market buy as a **bracket order**. The stop-loss and take-profit
+    are held on Alpaca's servers, so they still protect you if this server is down.
+  - **Sell signal**, position held: it cancels that symbol's bracket legs and sells the position.
+- **Strategies** (you choose one and tune it from the app):
+  - *SMA Crossover*: trend following.
+  - *RSI Mean Reversion*: buys oversold dips, with an optional trend filter.
+  - *Donchian Breakout*: momentum.
+- **Risk controls:**
+  - Position size as a % of equity.
+  - A cap on open positions.
+  - Stop-loss % and take-profit %.
+  - A daily loss limit. It blocks new entries for the rest of the day; exits still run.
+  - A re-entry cooldown.
+  - **Long-only**, so the bot never shorts.
+- **Mobile app:**
+  - Equity and day P/L, with an equity chart you can scrub.
+  - An auto-trading switch, with confirmation.
+  - Live signals for each symbol, showing *why* the bot did or didn't trade.
+  - Positions, each with a close button, plus a **Close all & stop** panic button.
+  - Orders, with cancel buttons.
+  - An activity log.
+  - Settings.
+  - You can install it to your home screen.
+- **Safety:**
+  - Paper trading by default. Live trading needs `ALPACA_PAPER=false` **and** `ALLOW_LIVE_TRADING=true`.
+  - Password login.
+  - The UI is reachable only through your tailnet.
+
+### Things to know
+
+- The bot manages **every position in your watchlist symbols**. That includes shares you bought by hand. Positions in
+  other symbols are left alone, but they do count toward *max positions*.
+- In accounts under $25k, **pattern-day-trader rules** apply to frequent same-day round trips.
+  Use 1-hour or 1-day bars and a cooldown to stay clear of them.
+- The free `iex` data feed covers a single exchange. Signals are fine for liquid stocks and ETFs.
+
+## Project layout
+
+```
+app/
+  main.py         FastAPI app: JSON API, login, serves the UI, starts the loop
+  engine.py       trading loop and decision logic
+  strategies.py   strategies (add your own: subclass Strategy, register it in STRATEGIES)
+  indicators.py   SMA / EMA / RSI / channels (plain Python)
+  risk.py         position sizing, bracket prices, daily-loss check
+  broker.py       thin wrapper around alpaca-py
+  store.py        SQLite: settings + activity log  (data/bot.db)
+  static/         the mobile web app (vanilla HTML/CSS/JS, no build step)
+tests/            unit + API tests;  tests/e2e = Playwright browser tests
+deploy/           install script, Proxmox LXC script, Tailscale serve config
+```
+
+---
+
+## 1. Get Alpaca API keys
+
+1. Sign up at <https://app.alpaca.markets>. A paper account is free.
+2. Switch to **Paper Trading**, open **API Keys**, and generate a key. Copy the key and the secret.
+
+## 2. Try it on your PC first (optional)
+
+```bash
+python -m venv .venv
+.venv/Scripts/activate            # Windows  (Linux/macOS: source .venv/bin/activate)
+pip install -r requirements-dev.txt
+cp .env.example .env              # fill ALPACA_API_KEY, ALPACA_SECRET_KEY, APP_PASSWORD; set COOKIE_SECURE=false
+uvicorn app.main:app --reload
+```
+
+Then open <http://localhost:8000>.
+
+**Preview the UI without any keys.** This uses a fake broker with sample data, and no orders are sent:
+
+```bash
+python -m tests.e2e.serve_demo     # http://127.0.0.1:8765  password: demo
+```
+
+## 3. Proxmox: LXC or VM?
+
+Docker works in either one.
+
+| | **LXC** (lighter) | **VM** (most isolated) |
+|---|---|---|
+| RAM | ~300 MB in use | ~600 MB+ |
+| Setup | `deploy/proxmox/create-lxc.sh` does it all | Install Debian/Ubuntu, then Docker |
+| Notes | Needs `nesting=1,keyctl=1` (the script sets them) | Proxmox's officially recommended way to run Docker |
+
+The Tailscale container runs in **userspace mode**, so you don't need `/dev/net/tun` passthrough in the LXC.
+
+### Option A: LXC (scripted)
+
+On the **Proxmox host** shell, as root:
+
+```bash
+# copy deploy/proxmox/create-lxc.sh to the host, then:
+bash create-lxc.sh
+# options: CTID=210 STORAGE=local-zfs MEMORY=2048 IP=192.168.1.50/24 GATEWAY=192.168.1.1 bash create-lxc.sh
+```
+
+This creates an unprivileged Debian container (2 cores, 1 GB RAM, 8 GB disk, starts on boot) and installs Docker in it.
+
+### Option B: VM
+
+Create a Debian 12/13 or Ubuntu 24.04 VM (1–2 GB RAM, 10 GB disk), then run the following inside it:
+`curl -fsSL https://get.docker.com | sh`.
+
+## 4. Get the code onto the box
+
+Pick one:
+
+```bash
+# a) from a git remote (private GitHub/Gitea repo)
+git clone <your-repo-url> /opt/alpaca-trading-bot
+
+# b) copy from your PC to the LXC/VM over SSH
+scp -r alpaca-trading-bot root@<ip>:/opt/
+
+# c) from the Proxmox host into an LXC, without SSH (tar it first)
+tar czf bot.tgz alpaca-trading-bot && pct push <CTID> bot.tgz /opt/bot.tgz
+pct exec <CTID> -- tar xzf /opt/bot.tgz -C /opt
+```
+
+## 5. Set up Tailscale
+
+1. In the [Tailscale admin console](https://login.tailscale.com/admin/dns), go to **DNS** and turn on **MagicDNS** and
+   **HTTPS Certificates**.
+2. Go to **Settings → Keys** and generate an **auth key**. It only needs to work once: the device remembers its
+   login in a Docker volume.
+
+## 6. Install and start
+
+Inside the LXC/VM:
+
+```bash
+cd /opt/alpaca-trading-bot
+bash deploy/install.sh        # first run creates .env with a random UI password and prints it
+nano .env                     # paste ALPACA_API_KEY, ALPACA_SECRET_KEY, TS_AUTHKEY
+bash deploy/install.sh        # builds and starts; prints your https://trading-bot.<tailnet>.ts.net URL
+```
+
+On your phone, open that URL with the Tailscale app connected. Log in with the password from `.env`, then use
+**Share → Add to Home Screen**.
+
+- **Already run Tailscale on the LXC/VM itself?** Use `bash deploy/install.sh host-tailscale`, then
+  `sudo tailscale serve --bg 8000`.
+- **Want LAN access too?** Uncomment `ports:` under the `tailscale` service in `docker-compose.yml` and set
+  `COOKIE_SECURE=false`.
+
+## 7. Running it
+
+- **Update:** run `bash deploy/install.sh` again. It does `git pull` if there's a remote, then rebuilds and restarts.
+- **Logs:** `docker logs -f trading-bot`
+- **Stop:** `docker compose down`. Bracket stop-losses stay active on Alpaca.
+- **Back up:** the `data/` folder (settings + activity log), plus `.env`. You can also back up the whole CT/VM with
+  Proxmox Backup.
+
+## Going live (real money)
+
+1. Run on paper long enough to trust the strategy and your settings.
+2. Generate **live** API keys in Alpaca.
+3. In `.env`, put in the live keys and set `ALPACA_PAPER=false` and `ALLOW_LIVE_TRADING=true`.
+4. Restart: `bash deploy/install.sh`. The header badge turns into a red pulsing **LIVE** badge.
+
+If only `ALPACA_PAPER=false` is set, the bot refuses to connect.
+
+## Tests
+
+```bash
+pytest                    # unit + API tests, no network needed
+pytest tests/e2e          # Playwright browser tests (iPhone 13 viewport) against the fake broker
+pytest tests/e2e --headed # watch them run
+```
+
+Before the first e2e run, install the browser once with `python -m playwright install chromium`.
+Screenshots of every screen are saved to `test-results/screens/`.

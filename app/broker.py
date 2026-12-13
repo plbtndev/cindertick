@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
+from alpaca.common.exceptions import APIError
 from alpaca.data.enums import Adjustment, DataFeed
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest, StockLatestTradeRequest
@@ -16,10 +17,13 @@ from alpaca.trading.client import TradingClient
 from alpaca.trading.enums import OrderClass, OrderSide, QueryOrderStatus, TimeInForce
 from alpaca.trading.requests import (
     GetOrdersRequest,
+    LimitOrderRequest,
     MarketOrderRequest,
     StopLossRequest,
+    StopOrderRequest,
     TakeProfitRequest,
 )
+from requests.adapters import HTTPAdapter
 
 # UI-selectable bar timeframes -> (alpaca TimeFrame, minutes per bar)
 TIMEFRAMES: dict[str, tuple[TimeFrame, int]] = {
@@ -29,6 +33,44 @@ TIMEFRAMES: dict[str, tuple[TimeFrame, int]] = {
     "1Hour": (TimeFrame(1, TimeFrameUnit.Hour), 60),
     "1Day": (TimeFrame(1, TimeFrameUnit.Day), 1440),
 }
+
+
+# (connect, read) seconds. alpaca-py sets no timeout, so a stalled connection
+# would otherwise hang a trading cycle forever.
+HTTP_TIMEOUT = (5, 20)
+# Ignore "latest" trades older than this when sizing an order.
+MAX_PRICE_AGE = timedelta(minutes=15)
+CLOSE_ATTEMPTS = 10
+CLOSE_RETRY_SECONDS = 0.5
+
+
+class OrderRejected(RuntimeError):
+    """The order definitely does not exist at Alpaca."""
+
+
+class OrderUncertain(RuntimeError):
+    """The order may or may not have reached Alpaca (timeout, gateway error)."""
+
+
+class ExitFailed(RuntimeError):
+    """A position could not be closed. `unprotected` is True when its stop-loss
+    and take-profit could not be confirmed either."""
+
+    def __init__(self, message: str, unprotected: bool):
+        super().__init__(message)
+        self.unprotected = unprotected
+
+
+class _TimeoutAdapter(HTTPAdapter):
+    def send(self, request, *args, **kwargs):
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = HTTP_TIMEOUT
+        return super().send(request, *args, **kwargs)
+
+
+def _with_timeouts(client: Any) -> Any:
+    client._session.mount("https://", _TimeoutAdapter())
+    return client
 
 
 @dataclass
@@ -80,8 +122,8 @@ def drop_incomplete(candles: list[Candle], timeframe: str, now: Optional[datetim
 class Broker:
     def __init__(self, api_key: str, secret_key: str, paper: bool, feed: str = "iex"):
         self.paper = paper
-        self.trading = TradingClient(api_key, secret_key, paper=paper)
-        self.data = StockHistoricalDataClient(api_key, secret_key)
+        self.trading = _with_timeouts(TradingClient(api_key, secret_key, paper=paper))
+        self.data = _with_timeouts(StockHistoricalDataClient(api_key, secret_key))
         self.feed = DataFeed.SIP if feed.lower() == "sip" else DataFeed.IEX
 
     # ---------------------------------------------------------------- reads
@@ -142,6 +184,15 @@ class Broker:
         )
         return [self._order(o) for o in self.trading.get_orders(filter=req)]
 
+    def find_order(self, client_order_id: str) -> Optional[dict]:
+        """Look an order up by our own id. None means Alpaca has no such order."""
+        try:
+            return self._order(self.trading.get_order_by_client_id(client_order_id))
+        except APIError as e:
+            if e.status_code == 404:
+                return None
+            raise
+
     @staticmethod
     def _order(o: Any) -> dict:
         return {
@@ -200,7 +251,8 @@ class Broker:
         res = self.data.get_stock_latest_trade(
             StockLatestTradeRequest(symbol_or_symbols=symbols, feed=self.feed)
         )
-        return {sym: float(t.price) for sym, t in res.items()}
+        cutoff = datetime.now(timezone.utc) - MAX_PRICE_AGE
+        return {sym: float(t.price) for sym, t in res.items() if t.timestamp >= cutoff}
 
     # --------------------------------------------------------------- writes
     def buy(
@@ -209,54 +261,178 @@ class Broker:
         qty: int,
         take_profit: Optional[float],
         stop_loss: Optional[float],
-        client_order_id: Optional[str] = None,
+        client_order_id: str,
     ) -> dict:
-        """Market buy, with a server-side bracket (TP + SL) when prices are given.
-        Brackets are GTC so protection survives overnight even if the bot is down."""
+        """Market buy with whichever protective legs are given. The legs are GTC and
+        held by Alpaca, so they survive overnight even if the bot is down.
+
+        Raises OrderRejected if the order does not exist, OrderUncertain if it might."""
         kwargs: dict[str, Any] = dict(
             symbol=symbol,
             qty=qty,
             side=OrderSide.BUY,
             client_order_id=client_order_id,
+            time_in_force=TimeInForce.DAY,
         )
-        if take_profit and stop_loss:
-            kwargs.update(
-                time_in_force=TimeInForce.GTC,
-                order_class=OrderClass.BRACKET,
-                take_profit=TakeProfitRequest(limit_price=take_profit),
-                stop_loss=StopLossRequest(stop_price=stop_loss),
-            )
-        elif stop_loss:
-            kwargs.update(
-                time_in_force=TimeInForce.GTC,
-                order_class=OrderClass.OTO,
-                stop_loss=StopLossRequest(stop_price=stop_loss),
-            )
-        else:
-            kwargs.update(time_in_force=TimeInForce.DAY)
-        order = self.trading.submit_order(order_data=MarketOrderRequest(**kwargs))
-        return self._order(order)
+        if take_profit is not None:
+            kwargs["take_profit"] = TakeProfitRequest(limit_price=take_profit)
+        if stop_loss is not None:
+            kwargs["stop_loss"] = StopLossRequest(stop_price=stop_loss)
+        legs = (take_profit is not None) + (stop_loss is not None)
+        if legs:
+            kwargs["time_in_force"] = TimeInForce.GTC
+            kwargs["order_class"] = OrderClass.BRACKET if legs == 2 else OrderClass.OTO
+        request = MarketOrderRequest(**kwargs)
+        try:
+            return self._order(self.trading.submit_order(order_data=request))
+        except Exception as e:  # noqa: BLE001
+            # The SDK itself retries after a 504, so even a "duplicate id" rejection
+            # can mean the first attempt was accepted. Ask Alpaca what really exists.
+            try:
+                found = self.find_order(client_order_id)
+            except Exception:  # noqa: BLE001
+                raise OrderUncertain(f"{symbol}: {e}") from e
+            if found:
+                return found
+            if isinstance(e, APIError) and e.status_code is not None and 400 <= e.status_code < 500:
+                raise OrderRejected(str(e)) from e
+            raise OrderUncertain(f"{symbol}: {e}") from e
 
     def exit_position(self, symbol: str) -> dict:
-        """Cancel this symbol's open orders (e.g. bracket legs holding the shares),
-        then liquidate the position."""
-        for o in self.orders(status="open", limit=500, symbols=[symbol]):
+        """Cancel this symbol's open orders (bracket legs hold the shares), then
+        liquidate. If that fails, put the cancelled protection back."""
+        orders = self._open_orders_with_legs(symbol)
+        for o in orders:
             try:
                 self.trading.cancel_order_by_id(o["id"])
-            except Exception:
-                pass
+            except Exception:  # noqa: BLE001
+                pass  # already filled/cancelled, or the close below will fail and recover
+        return self._close_or_protect(symbol, orders)
+
+    def close_all(self) -> dict:
+        """Cancel every order and liquidate every position. Returns which symbols
+        have a liquidation order and which failed; fills happen afterwards."""
+        try:
+            before = self._open_orders_with_legs()
+        except Exception:  # noqa: BLE001
+            before = []  # never let bookkeeping block the panic button
+        submitted: set[str] = set()
+        # Explicit, because there may be pending buys but no positions yet.
+        try:
+            self.trading.cancel_orders()
+        except Exception:  # noqa: BLE001
+            pass  # whatever is left is reported below
+        try:
+            for r in self.trading.close_all_positions(cancel_orders=True) or []:
+                if r.symbol and r.status is not None and 200 <= r.status < 300:
+                    submitted.add(r.symbol)
+        except Exception:  # noqa: BLE001
+            pass  # fall through to closing one by one
+        # Anything still held without an accepted close is retried one by one. This
+        # also catches a buy that filled while we were cancelling.
+        failed: dict[str, str] = {}
+        unprotected: list[str] = []
+        for p in self.positions():
+            sym = p["symbol"]
+            if sym in submitted:
+                continue
+            try:
+                self._close_or_protect(sym, [o for o in before if o["symbol"] == sym])
+                submitted.add(sym)
+            except ExitFailed as e:
+                failed[sym] = str(e)
+                if e.unprotected:
+                    unprotected.append(sym)
+        leftover = [o for o in self.orders(status="open", limit=500) if o["side"] == "buy"]
+        for o in leftover:
+            failed.setdefault(o["symbol"], "A buy order is still open")
+        return {"submitted": sorted(submitted), "failed": failed, "unprotected": unprotected}
+
+    def cancel_order(self, order_id: str) -> None:
+        self.trading.cancel_order_by_id(order_id)
+
+    # ----------------------------------------------------- exit and recovery
+    def _open_orders_with_legs(self, symbol: Optional[str] = None) -> list[dict]:
+        """Open orders including nested legs: a bracket's stop-loss waits in the
+        "held" state under its take-profit and may not be listed on its own."""
+        req = GetOrdersRequest(
+            status=QueryOrderStatus.OPEN, limit=500, nested=True, symbols=[symbol] if symbol else None
+        )
+        out: dict[str, dict] = {}
+        stack = list(self.trading.get_orders(filter=req))
+        while stack:
+            o = stack.pop()
+            out[str(o.id)] = self._order(o)
+            stack.extend(o.legs or [])
+        done = {"filled", "canceled", "expired", "rejected", "replaced"}
+        return [o for o in out.values() if o["status"] not in done]
+
+    def _position(self, symbol: str) -> Optional[dict]:
+        return next((p for p in self.positions() if p["symbol"] == symbol), None)
+
+    def _close_or_protect(self, symbol: str, cancelled: list[dict]) -> dict:
         last_err: Optional[Exception] = None
-        for _ in range(10):  # cancels take a moment to release held qty
+        for _ in range(CLOSE_ATTEMPTS):  # cancels take a moment to release held qty
             try:
                 return self._order(self.trading.close_position(symbol))
             except Exception as e:  # noqa: BLE001
                 last_err = e
-                time.sleep(0.5)
-        raise RuntimeError(f"Could not close {symbol}: {last_err}")
+                if not isinstance(e, APIError) or e.status_code == 404:
+                    break  # no answer (it may have worked) or nothing to close
+                time.sleep(CLOSE_RETRY_SECONDS)
+        try:
+            return self._recover(symbol, cancelled, last_err)
+        except ExitFailed:
+            raise
+        except Exception as e:  # noqa: BLE001
+            raise ExitFailed(
+                f"Could not close {symbol} ({last_err}) and could not restore its stop-loss/take-profit ({e}). "
+                "Check this position in Alpaca now.",
+                unprotected=True,
+            ) from e
 
-    def close_all(self) -> int:
-        res = self.trading.close_all_positions(cancel_orders=True)
-        return len(res or [])
-
-    def cancel_order(self, order_id: str) -> None:
-        self.trading.cancel_order_by_id(order_id)
+    def _recover(self, symbol: str, cancelled: list[dict], cause: Optional[Exception]) -> dict:
+        """After a failed close, find out where things stand and re-protect."""
+        position = self._position(symbol)
+        if position is None:
+            return {"symbol": symbol, "status": "no_position"}
+        exits = [o for o in self._open_orders_with_legs(symbol) if o["side"] == "sell"]
+        market = next((o for o in exits if o["type"] == "market"), None)
+        if market:
+            return market  # the close did reach Alpaca
+        old = [o for o in cancelled if o["side"] == "sell"]
+        stops = [o["stop_price"] for o in old if o["stop_price"] is not None]
+        limits = [o["limit_price"] for o in old if o["type"] == "limit" and o["limit_price"] is not None]
+        if not stops and not limits:
+            raise ExitFailed(f"Could not close {symbol}: {cause}. It has no stop-loss or take-profit.", unprotected=True)
+        if any(o["stop_price"] is not None for o in exits) or (exits and not stops):
+            raise ExitFailed(f"Could not close {symbol}: {cause}. Its protection is still in place.", unprotected=False)
+        for o in exits:  # a lone take-profit would hold the shares the stop needs
+            self.trading.cancel_order_by_id(o["id"])
+        qty = int(position["qty"] or 0)  # GTC protection needs whole shares
+        if qty < 1:
+            raise RuntimeError("less than one whole share held")
+        common: dict[str, Any] = dict(symbol=symbol, qty=qty, side=OrderSide.SELL, time_in_force=TimeInForce.GTC)
+        # With several old brackets, keep the tightest stop and nearest target.
+        if stops and limits:
+            request: Any = LimitOrderRequest(
+                **common,
+                order_class=OrderClass.OCO,
+                take_profit=TakeProfitRequest(limit_price=min(limits)),
+                stop_loss=StopLossRequest(stop_price=max(stops)),
+            )
+        elif stops:
+            request = StopOrderRequest(**common, stop_price=max(stops))
+        else:
+            request = LimitOrderRequest(**common, limit_price=min(limits))
+        for attempt in range(3):
+            try:
+                self.trading.submit_order(order_data=request)
+                break
+            except Exception:  # noqa: BLE001
+                if attempt == 2:
+                    raise
+                time.sleep(CLOSE_RETRY_SECONDS)
+        raise ExitFailed(
+            f"Could not close {symbol}: {cause}. Its stop-loss/take-profit was put back.", unprotected=False
+        )

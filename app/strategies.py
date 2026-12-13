@@ -3,6 +3,7 @@ returns buy / sell / hold. Add your own by subclassing Strategy and registering 
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
@@ -24,6 +25,7 @@ class Param:
     max: float
     step: float = 1
     help: str = ""
+    integer: bool = False  # bar counts: fractions make no sense
 
 
 class Strategy:
@@ -40,6 +42,10 @@ class Strategy:
                 v = float(v)
             except (TypeError, ValueError):
                 v = p.default
+            if not math.isfinite(v):
+                v = p.default
+            if p.integer:
+                v = round(v)
             out[k] = min(max(v, p.min), p.max)
         return out
 
@@ -70,8 +76,8 @@ class SmaCrossover(Strategy):
         "sells when it crosses back below."
     )
     params = {
-        "fast": Param("Fast SMA", 10, 2, 100, 1, "Bars in the fast average"),
-        "slow": Param("Slow SMA", 30, 5, 300, 1, "Bars in the slow average"),
+        "fast": Param("Fast SMA", 10, 2, 100, 1, "Bars in the fast average", integer=True),
+        "slow": Param("Slow SMA", 30, 5, 300, 1, "Bars in the slow average", integer=True),
     }
 
     def min_bars(self, p):
@@ -102,10 +108,10 @@ class RsiReversion(Strategy):
         "Optional trend filter only buys when price is above a long SMA."
     )
     params = {
-        "period": Param("RSI period", 14, 2, 50),
+        "period": Param("RSI period", 14, 2, 50, integer=True),
         "oversold": Param("Oversold (buy below)", 30, 5, 50),
         "overbought": Param("Overbought (sell above)", 70, 50, 95),
-        "trend_sma": Param("Trend filter SMA (0 = off)", 0, 0, 300, 1, "Only buy above this SMA"),
+        "trend_sma": Param("Trend filter SMA (0 = off)", 0, 0, 300, 1, "Only buy above this SMA", integer=True),
     }
 
     def min_bars(self, p):
@@ -140,8 +146,8 @@ class DonchianBreakout(Strategy):
         "sells when it closes below the lowest low of the last M bars."
     )
     params = {
-        "entry": Param("Entry lookback (bars)", 20, 5, 200),
-        "exit": Param("Exit lookback (bars)", 10, 3, 200),
+        "entry": Param("Entry lookback (bars)", 20, 5, 200, integer=True),
+        "exit": Param("Exit lookback (bars)", 10, 3, 200, integer=True),
     }
 
     def min_bars(self, p):

@@ -20,7 +20,9 @@ def position_qty(equity: float, buying_power: float, price: float, size_pct: flo
 
 
 def bracket_prices(price: float, stop_loss_pct: float, take_profit_pct: float) -> tuple[Optional[float], Optional[float]]:
-    """Returns (take_profit_limit, stop_loss_stop). 0% disables that leg."""
+    """Returns (take_profit_limit, stop_loss_stop). 0% disables that leg.
+    Raises ValueError if a requested stop can't be placed, so that the caller
+    skips the entry instead of buying without the protection it asked for."""
     tp = round_price(price * (1 + take_profit_pct / 100.0)) if take_profit_pct > 0 else None
     sl = round_price(price * (1 - stop_loss_pct / 100.0)) if stop_loss_pct > 0 else None
     # Alpaca requires at least a cent between base price and each leg.
@@ -28,6 +30,8 @@ def bracket_prices(price: float, stop_loss_pct: float, take_profit_pct: float) -
         tp = round_price(price + 0.01)
     if sl is not None and sl > price - 0.01:
         sl = round_price(price - 0.01)
+    if sl is not None and sl <= 0:
+        raise ValueError(f"price ${price:g} is too low for a stop-loss")
     return tp, sl
 
 

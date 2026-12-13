@@ -110,3 +110,19 @@ def test_drop_incomplete():
     assert len(drop_incomplete(bars, "15Min", now)) == 2
     bars.append(Candle(now - timedelta(minutes=10), 1, 1, 1, 1, 1))
     assert len(drop_incomplete(bars, "15Min", now)) == 2
+
+
+@pytest.mark.parametrize("price", [0.00004, 0.00005])
+def test_bracket_prices_refuse_a_stop_that_rounds_to_nothing(price):
+    with pytest.raises(ValueError):
+        bracket_prices(price, 50, 0)
+
+
+def test_strategy_params_are_cleaned():
+    s = STRATEGIES["rsi_reversion"]
+    closes = [10 + (i % 5) for i in range(60)]
+    p = s.resolve({"trend_sma": 0.5, "period": 14.4, "oversold": float("nan")})
+    assert p["trend_sma"] == 0 and p["period"] == 14
+    assert p["oversold"] == s.params["oversold"].default
+    s.evaluate(closes, closes, closes, p)  # used to crash on the fractional average
+    assert s.resolve({"trend_sma": 999})["trend_sma"] == 300

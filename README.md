@@ -60,9 +60,8 @@ It runs in one Docker container, on a Proxmox LXC or VM.
   - The UI is reachable only through your tailnet.
   - If the API keys change to another Alpaca account (paper to live, for example), auto-trading pauses itself.
     Cooldowns, the daily halt and unfinished orders are kept separately for each account.
-    The bot can only look after the account whose keys it has. **Before you change the keys**, pause it, wait a
-    few minutes until the app shows no warnings, and check at Alpaca: no buy is open, no market sell is waiting, and
-    every position has the stop-loss you want. If something was unfinished, the Activity tab says so after the change; put the old keys back to let the bot finish.
+    The bot can only look after the account whose keys it has, so follow
+    [Changing the Alpaca account](#changing-the-alpaca-account) when you change them.
 
 ### Things to know
 
@@ -209,12 +208,27 @@ On your phone, open that URL with the Tailscale app connected. Log in with the p
 
 1. Run on paper long enough to trust the strategy and your settings.
 2. Generate **live** API keys in Alpaca.
-3. Pause the bot and make sure nothing is unfinished on the paper account (see **Safety** above).
+3. Follow steps 1 to 3 of [Changing the Alpaca account](#changing-the-alpaca-account) to leave the paper account tidy.
 4. In `.env`, put in the live keys and set `ALPACA_PAPER=false` and `ALLOW_LIVE_TRADING=true`.
 5. Restart: `bash deploy/install.sh`. The header badge turns into a red pulsing **LIVE** badge.
 6. Auto-trading is paused, because this is a different account. Check your settings, then switch it on in the app.
 
 If only `ALPACA_PAPER=false` is set, the bot refuses to connect.
+
+## Changing the Alpaca account
+
+Finish everything on the old account first. The new keys can't reach it.
+
+1. Pause the bot in the app. It still finishes what it started, so wait a few minutes until the app shows no warnings.
+2. Stop it, so that it can't send anything after your check: `docker stop cindertick`.
+3. Check the old account at Alpaca. No buy may be open, no market sell may be waiting, and every position must have the
+   stop-loss you want. If something is unfinished, start the bot again with the old keys (`docker start cindertick`),
+   let it finish, and go back to step 1.
+4. Change the keys in `.env` and run `bash deploy/install.sh`. Devices stay logged in. To log them all out, change
+   `APP_PASSWORD` as well.
+
+If something was left unfinished after all, the Activity tab says so after the change. Put the old keys back to let the
+bot finish it.
 
 ## Tests
 

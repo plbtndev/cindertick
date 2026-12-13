@@ -95,6 +95,9 @@ class FakeBroker:
     def sold_from(self, buy):
         return 0
 
+    def net_since(self, buy):
+        return 0
+
     def bought_since(self, buy):
         return False
 

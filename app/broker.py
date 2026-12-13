@@ -219,7 +219,9 @@ class Broker:
             "submitted_at": _iso(o.submitted_at),
             "filled_at": _iso(o.filled_at),
             # no fills after this; None while the order is open
-            "ended_at": _iso(max(filter(None, (o.filled_at, o.canceled_at, o.expired_at)), default=None)),
+            "ended_at": _iso(
+                max(filter(None, (o.filled_at, o.canceled_at, o.expired_at, o.replaced_at, o.failed_at)), default=None)
+            ),
         }
 
     def portfolio_history(self, period: str = "1M", timeframe: Optional[str] = None) -> dict:
@@ -318,13 +320,16 @@ class Broker:
         rest = [o for o in orders if o not in buys]
         self._cancel(buys)
         if buys and not self._wait_for_buys(symbol):
-            # More shares may arrive after the sale. If what is held has a stop-loss, keep
-            # it and stop here; without one, selling now is the safer choice.
-            if position and self._covers(rest, position, need_stop=True):
+            # More shares may arrive after the sale. If there is a stop-loss, keep it and
+            # stop here; without any, selling now is the safer choice.
+            covered = self._covered(rest, need_stop=True)
+            if position and covered > 0:
+                partly = covered < (position["qty"] or 0)
                 raise ExitFailed(
-                    f"Could not close {symbol} yet: a buy order is still being cancelled. "
-                    "Its stop-loss is still in place. Try again in a moment.",
-                    unprotected=False,
+                    f"Could not close {symbol} yet: a buy order is still being cancelled. Its stop-loss is still in place"
+                    + (f", but only for {covered:g} of {position['qty']:g} shares" if partly else "")
+                    + ". Try again in a moment.",
+                    unprotected=partly,
                 )
         self._cancel(rest)
         return self._close_or_protect(symbol, orders)
@@ -479,6 +484,25 @@ class Broker:
             for o in self.trading.get_orders(filter=req)
             if str(o.id) in own or (ended and o.submitted_at and o.submitted_at > ended)
         )
+
+    def net_since(self, buy: dict) -> float:
+        """Shares of this symbol bought minus sold since `buy` was placed, over all orders.
+        Added to what was held before, it tells what the position must be by now."""
+        placed = datetime.fromisoformat(buy["submitted_at"])
+        net = buy["filled_qty"] or 0.0  # known already, even if the order list is behind
+        req = GetOrdersRequest(status=QueryOrderStatus.ALL, limit=500, nested=True, symbols=[buy["symbol"]])
+        stack, seen = list(self.trading.get_orders(filter=req)), {buy["id"]}
+        while stack:
+            raw = stack.pop()
+            stack.extend(raw.legs or [])
+            o = self._order(raw)
+            if o["id"] in seen or not o["filled_qty"]:
+                continue
+            seen.add(o["id"])
+            last = o["ended_at"] or (o["submitted_at"] if o["status"] in ENDED else None)
+            if last is None or datetime.fromisoformat(last) >= placed:
+                net += o["filled_qty"] if o["side"] == "buy" else -o["filled_qty"]
+        return net
 
     def bought_since(self, buy: dict) -> bool:
         """Has any other buy of this symbol filled since this one was placed? Then the

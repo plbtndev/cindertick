@@ -397,12 +397,11 @@ class Engine:
             if order and order["status"] not in ENDED:
                 raise Conflict(found)
             position = next((p for p in b.positions() if p["symbol"] == intent["symbol"]), None)
-            lost = 0.0
-            if order and position:
-                lost = (order["filled_qty"] or 0) - b.sold_from(order) - position["qty"]
-                if lost <= intent.get("lost", 0):
-                    raise Conflict(found)
-            self._save_intent(client_id, {**intent, "lost": lost, "missing": None} if lost else None)
+            lost = self._shares_missing(b, order, intent, position) if order else 0.0
+            if order and not lost:
+                raise Conflict(found)
+            kept = {**intent, "lost": intent.get("lost", 0) + lost, "missing": None} if position and order else None
+            self._save_intent(client_id, kept)
             what = f"{lost:g} missing shares of a buy of" if lost else "Buy order for"
             self.store.log(
                 "system", f"{what} {intent['symbol']} released: not at Alpaca", level="warn", symbol=intent["symbol"]
@@ -459,6 +458,14 @@ class Engine:
             "The bot keeps trying."
         )
 
+    @staticmethod
+    def _shares_missing(b: Any, order: dict, intent: dict, position: Optional[dict]) -> float:
+        """Shares the position must have, going by all orders since this buy, but that
+        aren't in the list. Until that is 0, the list can't tell what became of the buy."""
+        expected = intent.get("before", 0) + b.net_since(order) - intent.get("lost", 0)
+        missing = expected - (position["qty"] if position else 0)
+        return missing if missing > 1e-6 else 0.0
+
     def _settle_one(self, b: Any, client_id: str, intent: dict) -> str:
         """Returns "open", "filled" or "unfilled". The intent is dropped unless open."""
         sym = intent["symbol"]
@@ -494,30 +501,23 @@ class Engine:
             if stuck and intent["partial"] and intent["sl"] is not None:
                 raise ExitFailed(self._no_stop_yet(intent), unprotected=True)
             return "open"
-        flatten, left, short = intent.get("flatten"), 0.0, False
+        flatten, left, short = intent.get("flatten"), 0.0, 0.0
         if filled:
             position = next((p for p in b.positions() if p["symbol"] == sym), None)
-            # Of these shares, how many are still held? They may be sold already, or the
-            # position list may not show them yet.
-            left = filled - b.sold_from(order) - intent.get("lost", 0)
-            if left <= 0 and position is None:
-                # Alpaca doesn't say whose shares were sold. If you sold others, ours may
-                # still show up, so look again before letting go.
-                note(gone=intent.get("gone") or time.time())
-                if time.time() - intent["gone"] < PARTIAL_FILL_SECONDS:
-                    return "open"
-            if left <= 0:
-                # The same when some are still held: make sure that they are covered.
-                if position and (flatten or intent["sl"] is not None):
-                    self._track_close(sym)
-                self._save_intent(client_id, None)
-                return "filled"
-            if position is None:
-                note(missing=intent.get("missing") or time.time())
-                return "open"
-            # Fewer than that: do what we can with those, and keep following the rest.
-            short = position["qty"] < left
+            # While shares are missing from the list, do what we can with the others and
+            # keep following. Only a complete list can show that ours are sold.
+            short = self._shares_missing(b, order, intent, position)
+            # Of this buy's shares, how many should still be there? Alpaca doesn't say whose
+            # shares a sale was of, so this only decides what to protect or sell.
+            left = filled - b.sold_from(order)
         note(missing=(intent.get("missing") or time.time()) if short else None)
+        if filled and (position is None or left <= 0):
+            if short:
+                return "open"
+            if position and (flatten or intent["sl"] is not None):
+                self._track_close(sym)  # whoever's they are, they must be covered
+            self._save_intent(client_id, None)
+            return "filled"
         # From here on, if something fails the intent stays and the next pass tries again.
         if filled and flatten:
             if sym not in b.unclosed():
@@ -631,7 +631,9 @@ class Engine:
 
         strat = get_strategy(s.strategy)
         params = strat.resolve(s.strategy_params.get(strat.key))
-        positions = {p["symbol"]: p for p in b.positions() if p["side"] == "long" and (p["qty"] or 0) > 0}
+        listed = b.positions()
+        before_buy = {p["symbol"]: p["qty"] or 0 for p in listed}
+        positions = {p["symbol"]: p for p in listed if p["side"] == "long" and (p["qty"] or 0) > 0}
         open_orders = b.orders(status="open", limit=500)
         self._check_closes(b)
         self.refresh_unprotected(b)
@@ -761,6 +763,7 @@ class Engine:
                             "qty": qty,
                             "cost": qty * price,
                             "ts": ts,
+                            "before": before_buy.get(sym, 0),
                             "tp": tp,
                             "sl": sl,
                         }

@@ -21,7 +21,8 @@ def api_error(status, message="nope"):
 def order(**kw):
     base = dict.fromkeys(
         ["client_order_id", "order_type", "type", "order_class", "qty", "notional", "filled_qty", "filled_avg_price",
-         "limit_price", "stop_price", "time_in_force", "submitted_at", "filled_at", "canceled_at", "expired_at", "legs"]
+         "limit_price", "stop_price", "time_in_force", "submitted_at", "filled_at", "canceled_at", "expired_at", "replaced_at",
+         "failed_at", "legs"]
     )
     return NS(**{**base, "id": "o1", "symbol": "AAA", "side": "sell", "status": "new", **kw})
 
@@ -377,10 +378,11 @@ def test_exit_waits_for_a_pending_buy_before_it_touches_the_stop(b):
     assert log[:3] == ["buy", "still there", "gone"] and sorted(log[3:5]) == ["sl", "tp"] and log[5] == "sell"
 
 
-@pytest.mark.parametrize("has_stop", [True, False])
+@pytest.mark.parametrize("held, has_stop", [("10", True), ("15", True), ("10", False)])
 @pytest.mark.parametrize("lookup_fails", [True, False])
-def test_exit_keeps_the_stop_while_a_buy_cannot_be_ended(b, has_stop, lookup_fails):
+def test_exit_keeps_the_stop_while_a_buy_cannot_be_ended(b, held, has_stop, lookup_fails):
     t = b.trading
+    t.held = [position(qty=held)]
     t.open = [order(id="buy", side="buy", type="market", qty="5"), *(BRACKET if has_stop else [])]
     cancel, get_orders = t.cancel_order_by_id, t.get_orders
 
@@ -393,7 +395,8 @@ def test_exit_keeps_the_stop_while_a_buy_cannot_be_ended(b, has_stop, lookup_fai
     if has_stop:
         with pytest.raises(ExitFailed) as e:
             b.exit_position("AAA")
-        assert e.value.unprotected is False and t.cancelled == ["buy"]
+        assert t.cancelled == ["buy"]
+        assert e.value.unprotected is (held == "15") and ("10 of 15" in str(e.value)) is (held == "15")
     else:
         assert b.exit_position("AAA")["id"] == "mkt"  # nothing protects it: sell now
 
@@ -414,6 +417,26 @@ def test_bought_since(b, other, expected):
     ended = None if hours is None else t0 + timedelta(hours=hours)
     b.trading.open = [order(**{"id": "u", "side": "buy", "filled_at": ended, **other})]
     assert b.bought_since({"id": "b1", "symbol": "AAA", "submitted_at": t0.isoformat()}) is expected
+
+
+def test_net_since_adds_up_every_order_of_the_symbol(b):
+    t0 = datetime(2026, 1, 5, 15, tzinfo=timezone.utc)
+    later, earlier = t0 + timedelta(hours=1), t0 - timedelta(hours=1)
+    stop = order(id="sl", filled_qty="3", status="filled", filled_at=later)
+    b.trading.open = [
+        order(id="b1", side="buy", filled_qty="10", status="canceled", canceled_at=later,
+              legs=[order(id="tp", filled_qty="1", status="canceled", canceled_at=later, legs=[stop])]),
+        stop,  # listed on its own as well: counts once
+        order(id="u1", side="buy", filled_qty="5", submitted_at=earlier, status="filled", filled_at=later),
+        order(id="u2", filled_qty="2", submitted_at=later, status="partially_filled"),
+        order(id="u3", filled_qty="7", submitted_at=earlier, status="filled", filled_at=earlier),
+        order(id="u4", filled_qty="7", submitted_at=earlier, status="rejected"),
+        order(id="u5", submitted_at=later),
+    ]
+    buy = {"id": "b1", "symbol": "AAA", "filled_qty": 10, "submitted_at": t0.isoformat()}
+    assert b.net_since(buy) == 10 - 1 - 3 + 5 - 2
+    b.trading.open = []  # the list is behind: the buy itself still counts
+    assert b.net_since(buy) == 10
 
 
 def test_exit_does_not_cancel_a_close_that_is_already_waiting(b):

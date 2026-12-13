@@ -41,6 +41,7 @@ class FakeBroker:
         # idle: no order closes all of it; selling: an order sells what the stop doesn't cover
         self.sold, self.idle, self.selling = {}, set(), set()
         self.blocked, self.user_bought = {}, False
+        self.others = 0  # shares the user bought minus sold since the bot's buy
 
     def clock(self):
         return {"is_open": self.is_open, "timestamp": f"{self.day}T10:00:00-05:00"}
@@ -64,6 +65,9 @@ class FakeBroker:
 
     def sold_from(self, buy):
         return self.sold.get(buy["symbol"], 0)
+
+    def net_since(self, buy):
+        return buy["filled_qty"] - self.sold.get(buy["symbol"], 0) + self.others
 
     def bought_since(self, buy):
         return self.user_bought
@@ -209,7 +213,7 @@ def test_daily_loss_halts_entries_but_allows_exits(make_engine):
     assert any(e["kind"] == "risk" for e in store.events())
 
 
-def test_cooldown_blocks_reentry(make_engine, monkeypatch):
+def test_cooldown_blocks_reentry(make_engine):
     b = FakeBroker({"AAA": BUY_SERIES})
     eng, _ = make_engine(b, cooldown_minutes=60)
     eng.cycle()
@@ -218,9 +222,6 @@ def test_cooldown_blocks_reentry(make_engine, monkeypatch):
     eng.cycle()  # filled, but not in the position list yet: still counts as a position
     assert b.bought == [] and "pending" in eng.signals["AAA"]["note"]
     b.sold["AAA"] = 10_000  # its take-profit has sold everything again
-    eng.cycle()
-    now = time.time()
-    monkeypatch.setattr(time, "time", lambda: now + 61)
     eng.cycle()
     eng.cycle()
     assert b.bought == []
@@ -868,7 +869,9 @@ def test_a_smaller_position_does_not_settle_a_filled_buy(make_engine):
     eng, store = make_engine(b)
     eng.cycle()
     filled = b.bought[0][1]
-    b._positions = [pos("AAA", 1)]  # bought by hand; ours aren't listed yet
+    b._positions, b.others = [pos("AAA", 1)], 1  # bought by hand; ours aren't listed yet
+    eng.settle()
+    b.sold["AAA"], b.others = filled, filled + 1  # as many sold, but of others bought by hand
     eng.settle()
     assert pending(store) == ["AAA"] and b.protected == []  # its own bracket protects it
     b._positions = [pos("AAA", filled + 1)]
@@ -876,25 +879,41 @@ def test_a_smaller_position_does_not_settle_a_filled_buy(make_engine):
     assert pending(store) == []
 
 
-def test_sold_shares_are_looked_for_again_before_letting_go(make_engine):
+def test_a_sale_of_other_shares_does_not_settle_a_partial_fill(make_engine):
     b, eng, store = partial(make_engine, age=120)
-    b.sold["AAA"], b._positions = 10, []  # ours, or others you had
+    b.sold["AAA"], b.others, b._positions = 10, 10, []  # you bought and sold ten; ours aren't listed
     eng.settle()
-    assert pending(store) == ["AAA"]
-    b._positions, b.idle = [pos("AAA", 10)], {"AAA"}  # it was others: ours show up
+    age_intents(store, 86400)
+    eng.settle()
+    assert pending(store) == ["AAA"] and eng.unknown_buys()  # no time limit: the user is asked
+    b._positions, b.idle = [pos("AAA", 10)], {"AAA"}
     eng.settle()
     eng.settle()
     assert pending(store) == [] and "AAA" in eng.state["unprotected"]
 
 
-def test_sold_partial_fill_is_settled_after_a_while(make_engine, monkeypatch):
+def test_partial_fill_that_is_sold_is_settled_at_once(make_engine):
     b, eng, store = partial(make_engine, age=120)
     b.sold["AAA"], b._positions = 10, []
     eng.settle()
-    now = time.time()
-    monkeypatch.setattr(time, "time", lambda: now + 61)
-    eng.settle()
     assert pending(store) == [] and eng.unknown_buys() == []
+
+
+def test_shares_sold_while_the_buy_was_filling_are_not_missing(make_engine):
+    b, eng, store = partial(make_engine, age=120)
+    b.others, b._positions = -6, [pos("AAA", 4)]
+    eng.settle()
+    assert len(b.protected) == 1 and pending(store) == []
+
+
+def test_shares_held_before_the_buy_count_too(make_engine):
+    b = FakeBroker({"AAA": BUY_SERIES}, positions=[{**pos("AAA", -5), "side": "short"}])
+    eng, store = make_engine(b)
+    eng.cycle()
+    filled = b.bought[0][1]
+    b._positions = [pos("AAA", filled - 5)]
+    eng.settle()
+    assert pending(store) == []
 
 
 def test_warning_that_could_not_be_saved_is_saved_next_time(make_engine):
@@ -1083,7 +1102,7 @@ def test_only_the_user_can_give_up_on_missing_shares(make_engine):
     with pytest.raises(Conflict):
         eng.release_buy(cid)
     eng.settle()  # the four are still seen to
-    assert b.protected == [("AAA", 4, 9.36, 8.82)] and pending(store) == []
+    assert b.protected == [("AAA", 10, 9.36, 8.82)] and pending(store) == []  # at most what is held
     eng.settle()
     assert "AAA" in eng.state["unprotected"]  # placing it didn't help
 

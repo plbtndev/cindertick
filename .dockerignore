@@ -1,0 +1,11 @@
+.git
+.venv
+.env
+data
+data-demo
+tests
+test-results
+playwright-report
+**/__pycache__
+*.md
+deploy

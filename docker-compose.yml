@@ -1,0 +1,47 @@
+# Default deployment: the bot + a Tailscale sidecar.
+# The UI is reachable ONLY over your tailnet at https://<TS_HOSTNAME>.<tailnet>.ts.net
+#   docker compose up -d --build
+services:
+  tailscale:
+    image: tailscale/tailscale:stable
+    container_name: trading-bot-tailscale
+    hostname: ${TS_HOSTNAME:-trading-bot}
+    environment:
+      - TS_AUTHKEY=${TS_AUTHKEY:?Set TS_AUTHKEY in .env}
+      - TS_HOSTNAME=${TS_HOSTNAME:-trading-bot}
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_SERVE_CONFIG=/config/serve.json
+      # Userspace networking: no /dev/net/tun or NET_ADMIN needed, so it works
+      # unchanged inside an unprivileged Proxmox LXC.
+      - TS_USERSPACE=true
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+      - ./deploy/tailscale:/config:ro
+    restart: unless-stopped
+    # Uncomment to ALSO expose the UI on your LAN at http://<host-ip>:8000
+    # (then set COOKIE_SECURE=false in .env, since LAN access is plain HTTP).
+    # ports:
+    #   - "8000:8000"
+
+  bot:
+    build: .
+    image: alpaca-trading-bot:latest
+    container_name: trading-bot
+    # Share the Tailscale container's network so `tailscale serve` can proxy
+    # https://... -> http://127.0.0.1:8000
+    network_mode: service:tailscale
+    env_file: .env
+    environment:
+      - DATA_DIR=/data
+      - COOKIE_SECURE=${COOKIE_SECURE:-true}
+    volumes:
+      - ./data:/data
+    depends_on:
+      - tailscale
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+volumes:
+  tailscale-state:

@@ -1,0 +1,21 @@
+# Alternative: Tailscale is installed on the LXC/VM itself (not in Docker).
+# The bot listens on localhost only; publish it with:
+#   sudo tailscale serve --bg 8000
+#   docker compose -f docker-compose.host-tailscale.yml up -d --build
+services:
+  bot:
+    build: .
+    image: alpaca-trading-bot:latest
+    container_name: trading-bot
+    env_file: .env
+    environment:
+      - DATA_DIR=/data
+      - COOKIE_SECURE=${COOKIE_SECURE:-true}
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }

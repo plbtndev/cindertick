@@ -85,7 +85,7 @@ fi
 
 echo "==> Building and starting"
 $SUDO "${COMPOSE[@]}" up -d --build --remove-orphans
-# Only now: cindertick-update reads this too, and must not pick up a switch that failed.
+# Only now, so that a switch that failed is not remembered.
 echo "$MODE" > .deploy-mode
 $SUDO "${COMPOSE[@]}" ps
 

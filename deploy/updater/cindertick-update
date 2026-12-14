@@ -47,11 +47,7 @@ check_market_is_closed() {
 }
 
 compose_up() {
-  local files=()
-  if [ "$(cat .deploy-mode 2>/dev/null)" = host-tailscale ]; then
-    files=(-f docker-compose.host-tailscale.yml)
-  fi
-  docker compose "${files[@]}" up "$1" --no-build --remove-orphans
+  COMPOSE_FILE="$FILES" docker compose up "$1" --no-build --remove-orphans
 }
 
 healthy() {
@@ -93,7 +89,10 @@ finish() {
 }
 
 restore_files() {
-  git checkout -q "$OLD" && docker tag cindertick:previous cindertick:latest
+  local to="$OLD"
+  # Return to the branch, unless it has moved to other code since.
+  if [ -n "$BRANCH" ] && [ "$(git rev-parse "refs/heads/$BRANCH")" = "$OLD" ]; then to="$BRANCH"; fi
+  git checkout -q "$to" && docker tag cindertick:previous cindertick:latest
 }
 
 # Every step here can be repeated. "pending" is deleted only once the old version is back,
@@ -131,7 +130,7 @@ roll_back() {
 
 # An earlier run was cut off, by a reboot for example. Settle that before anything else.
 if [ -f "$STATE/pending" ]; then
-  read -r TAG OLD OLD_ID OLD_START <"$STATE/pending"
+  read -r TAG OLD OLD_ID OLD_START FILES BRANCH <"$STATE/pending"
   if [ "$TAG" = "$(cat "$STATE/installed" 2>/dev/null || true)" ]; then
     rm -f "$STATE/pending"  # the update was done, only this file was left
   fi
@@ -163,7 +162,11 @@ fi
 # Everything that can fail without touching the running bot comes first.
 docker pull -q "$IMAGE:$TAG"
 git fetch -q origin "refs/tags/$TAG:refs/tags/$TAG"
-OLD="$(git symbolic-ref -q --short HEAD || git rev-parse HEAD)"
+OLD="$(git rev-parse HEAD)"
+BRANCH="$(git symbolic-ref -q --short HEAD || true)"
+# The compose file the bot really runs with. .deploy-mode can be wrong after a cut-off switch.
+FILES="$(docker container inspect -f '{{index .Config.Labels "com.docker.compose.project.config_files"}}' cindertick | tr , :)"
+[ -n "$FILES" ] || { echo "The bot was not started with Docker Compose. Run: bash $DIR/deploy/install.sh"; exit 1; }
 OLD_ID="$(bot Id)"
 docker tag "$(bot Image)" cindertick:previous
 
@@ -173,7 +176,7 @@ check_market_is_closed
 
 echo "Installing $TAG"
 OLD_START="$(bot State.StartedAt)"
-echo "$TAG $OLD $OLD_ID $OLD_START" >"$STATE/pending.new"
+echo "$TAG $OLD $OLD_ID $OLD_START $FILES $BRANCH" >"$STATE/pending.new"
 mv "$STATE/pending.new" "$STATE/pending"
 sync "$STATE/pending" "$STATE"
 if install_new; then finish; fi

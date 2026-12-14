@@ -8,6 +8,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# deploy/updater/cindertick-update locks the same folder, so the two never run at the same time.
+exec 9<"$PWD"
+flock -n 9 || { echo "Waiting for the running update to finish..."; flock 9; }
+
 MODE="${1:-$(cat .deploy-mode 2>/dev/null || echo sidecar)}"
 COMPOSE=(docker compose)
 case "$MODE" in
@@ -61,12 +65,19 @@ if [ "$MODE" = "sidecar" ]; then
 fi
 
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1 && git remote get-url origin >/dev/null 2>&1; then
-  echo "==> Pulling latest code"
-  git pull --ff-only || echo "(git pull skipped — local changes or no network)"
+  if git symbolic-ref -q HEAD >/dev/null; then
+    echo "==> Pulling latest code"
+    git pull --ff-only || echo "(git pull skipped — local changes or no network)"
+  else
+    # cindertick-update checks out a release, not a branch, so there is nothing to pull.
+    echo "==> Staying on $(git describe --tags --always). For a newer release: cindertick-update --now"
+  fi
 fi
 
 echo "==> Building and starting"
 $SUDO "${COMPOSE[@]}" up -d --build --remove-orphans
+# This replaces whatever an interrupted cindertick-update left behind.
+$SUDO rm -f /var/lib/cindertick-update/pending
 $SUDO "${COMPOSE[@]}" ps
 
 if [ "$MODE" = "sidecar" ]; then

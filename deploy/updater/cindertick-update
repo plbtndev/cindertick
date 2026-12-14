@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Installs the latest GitHub release. Run by cindertick-update.timer, or by hand:
+#   cindertick-update          # waits while the US market is open
+#   cindertick-update --now    # installs right away, and retries a version that failed
+set -euo pipefail
+
+REPO=plbtndev/cindertick
+IMAGE=ghcr.io/plbtndev/cindertick
+DIR=/opt/cindertick
+STATE=/var/lib/cindertick-update
+BACKUPS=/var/backups/cindertick
+
+mkdir -p "$STATE" "$BACKUPS"
+chmod 700 "$BACKUPS"  # the backups contain your keys
+exec 9>"$STATE/lock"
+flock -n 9 || { echo "Another update is running."; exit 0; }
+cd "$DIR"
+
+NOW="${1:-}"
+TAG="$(curl -fsSL --max-time 30 "https://api.github.com/repos/$REPO/releases/latest" |
+  sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)"
+[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Unexpected version '$TAG'."; exit 1; }
+[ "$TAG" = "$(cat "$STATE/installed" 2>/dev/null || true)" ] && exit 0
+
+if [ "$NOW" != "--now" ]; then
+  if [ "$TAG" = "$(cat "$STATE/failed" 2>/dev/null || true)" ]; then
+    echo "$TAG failed before. Publish a fixed release, or run: cindertick-update --now"
+    exit 0
+  fi
+  # Without this file, "date" would silently use UTC.
+  [ -f /usr/share/zoneinfo/America/New_York ] || { echo "Install tzdata first."; exit 1; }
+  read -r DAY TIME < <(TZ=America/New_York date '+%u %H%M')
+  if [ "$DAY" -le 5 ] && [ "$((10#$TIME))" -ge 900 ] && [ "$((10#$TIME))" -lt 1630 ]; then
+    echo "$TAG is waiting for the US market to close."
+    exit 0
+  fi
+fi
+
+if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+  echo "Files in $DIR were changed by hand. Undo that first: git -C $DIR status"
+  exit 1
+fi
+
+compose() {
+  local files=()
+  if [ "$(cat .deploy-mode 2>/dev/null)" = host-tailscale ]; then
+    files=(-f docker-compose.host-tailscale.yml)
+  fi
+  docker compose "${files[@]}" up -d --no-build --remove-orphans
+}
+
+healthy() {
+  for _ in $(seq 1 40); do
+    [ "$(docker inspect -f '{{.State.Health.Status}}' cindertick 2>/dev/null)" = healthy ] && return 0
+    sleep 3
+  done
+  return 1
+}
+
+# Everything that can fail without touching the running bot comes first.
+docker pull -q "$IMAGE:$TAG"
+git fetch -q origin "refs/tags/$TAG:refs/tags/$TAG"
+OLD="$(git rev-parse HEAD)"
+docker tag "$(docker inspect -f '{{.Image}}' cindertick)" cindertick:previous
+
+install_new() {
+  docker stop cindertick >/dev/null &&
+    (umask 077 && tar czf "$BACKUPS/before-$TAG-$(date +%Y%m%d-%H%M%S).tgz" data .env) &&
+    git checkout -q --detach "refs/tags/$TAG" &&
+    docker tag "$IMAGE:$TAG" cindertick:latest &&
+    compose && healthy
+}
+
+echo "Installing $TAG"
+if install_new; then
+  echo "$TAG" >"$STATE/installed"
+  rm -f "$STATE/failed"
+  find "$BACKUPS" -name 'before-*.tgz' -mtime +60 -delete
+  echo "$TAG is running."
+  exit 0
+fi
+
+echo "$TAG did not start properly. Going back to the previous version."
+echo "$TAG" >"$STATE/failed"
+docker logs --tail 30 cindertick || true
+git checkout -q --detach "$OLD"
+docker tag cindertick:previous cindertick:latest
+if compose && healthy; then
+  echo "The previous version is running again."
+else
+  echo "THE BOT IS NOT RUNNING. Check: docker logs cindertick"
+fi
+exit 1

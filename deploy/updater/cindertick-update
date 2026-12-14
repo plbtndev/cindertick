@@ -69,6 +69,12 @@ runs_new_image() {
   [ "$(bot Image)" = "$(docker image inspect -f '{{.Id}}' "$IMAGE:$TAG")" ]
 }
 
+# A rollback that was cut off can leave the new container running beside the old files.
+files_are_new() {
+  [ "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$TAG^{commit}")" ] &&
+    [ "$(docker image inspect -f '{{.Id}}' cindertick:latest)" = "$(docker image inspect -f '{{.Id}}' "$IMAGE:$TAG")" ]
+}
+
 install_new() {
   docker stop cindertick >/dev/null &&
     (umask 077 && tar czf "$BACKUPS/partial.tgz" data .env) &&
@@ -132,7 +138,7 @@ if [ -f "$STATE/pending" ]; then
 fi
 if [ -f "$STATE/pending" ]; then
   echo "The update to $TAG was interrupted."
-  if runs_new_image && [ "$(bot Id)" != "$OLD_ID" ] && healthy; then finish; fi
+  if files_are_new && runs_new_image && [ "$(bot Id)" != "$OLD_ID" ] && healthy; then finish; fi
   echo "Going back to the previous version."
   roll_back
 fi

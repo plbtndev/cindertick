@@ -12,6 +12,15 @@ cd "$(dirname "$0")/.."
 exec 9<"$PWD"
 flock -n 9 || { echo "Waiting for the running update to finish..."; flock 9; }
 
+# An interrupted cindertick-update leaves this file. Changing the code or the container now
+# would mix up the version it goes back to.
+PENDING=/var/lib/cindertick-update/pending
+if [ -f "$PENDING" ]; then
+  echo "An automatic update was interrupted. As root, run cindertick-update to settle it, then run this again."
+  echo "If that keeps failing, delete $PENDING to give up on going back."
+  exit 1
+fi
+
 MODE="${1:-$(cat .deploy-mode 2>/dev/null || echo sidecar)}"
 COMPOSE=(docker compose)
 case "$MODE" in
@@ -19,7 +28,6 @@ case "$MODE" in
   host-tailscale) COMPOSE+=(-f docker-compose.host-tailscale.yml) ;;
   *) echo "Unknown mode '$MODE'. Use: sidecar or host-tailscale"; exit 1 ;;
 esac
-echo "$MODE" > .deploy-mode
 
 SUDO=""
 [ "$(id -u)" -ne 0 ] && SUDO="sudo"
@@ -45,6 +53,7 @@ if [ ! -f .env ]; then
   fi
   echo "    nano .env"
   echo "then run this script again."
+  echo "$MODE" > .deploy-mode
   exit 0
 fi
 
@@ -76,17 +85,8 @@ fi
 
 echo "==> Building and starting"
 $SUDO "${COMPOSE[@]}" up -d --build --remove-orphans
-# An interrupted cindertick-update leaves this file, so that it can go back to the previous
-# version. Delete it only once the bot works.
-PENDING=/var/lib/cindertick-update/pending
-if $SUDO test -f "$PENDING"; then
-  echo "==> An update was interrupted. Checking that the bot works"
-  if $SUDO "${COMPOSE[@]}" up -d --no-build --wait --wait-timeout 120; then
-    $SUDO rm -f "$PENDING"
-  else
-    echo "The bot does not work. The next cindertick-update goes back to the previous version."
-  fi
-fi
+# Only now: cindertick-update reads this too, and must not pick up a switch that failed.
+echo "$MODE" > .deploy-mode
 $SUDO "${COMPOSE[@]}" ps
 
 if [ "$MODE" = "sidecar" ]; then

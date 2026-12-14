@@ -8,6 +8,19 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# deploy/updater/cindertick-update locks the same folder, so the two never run at the same time.
+exec 9<"$PWD"
+flock -n 9 || { echo "Waiting for the running update to finish..."; flock 9; }
+
+# An interrupted cindertick-update leaves this file. Changing the code or the container now
+# would mix up the version it goes back to.
+PENDING=/var/lib/cindertick-update/pending
+if [ -f "$PENDING" ]; then
+  echo "An automatic update was interrupted. As root, run cindertick-update to settle it, then run this again."
+  echo "If that keeps failing, delete $PENDING to give up on going back."
+  exit 1
+fi
+
 MODE="${1:-$(cat .deploy-mode 2>/dev/null || echo sidecar)}"
 COMPOSE=(docker compose)
 case "$MODE" in
@@ -15,7 +28,6 @@ case "$MODE" in
   host-tailscale) COMPOSE+=(-f docker-compose.host-tailscale.yml) ;;
   *) echo "Unknown mode '$MODE'. Use: sidecar or host-tailscale"; exit 1 ;;
 esac
-echo "$MODE" > .deploy-mode
 
 SUDO=""
 [ "$(id -u)" -ne 0 ] && SUDO="sudo"
@@ -41,6 +53,7 @@ if [ ! -f .env ]; then
   fi
   echo "    nano .env"
   echo "then run this script again."
+  echo "$MODE" > .deploy-mode
   exit 0
 fi
 
@@ -61,12 +74,19 @@ if [ "$MODE" = "sidecar" ]; then
 fi
 
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1 && git remote get-url origin >/dev/null 2>&1; then
-  echo "==> Pulling latest code"
-  git pull --ff-only || echo "(git pull skipped — local changes or no network)"
+  if git symbolic-ref -q HEAD >/dev/null; then
+    echo "==> Pulling latest code"
+    git pull --ff-only || echo "(git pull skipped — local changes or no network)"
+  else
+    # cindertick-update checks out a release, not a branch, so there is nothing to pull.
+    echo "==> Staying on $(git describe --tags --always). For a newer release: cindertick-update --now"
+  fi
 fi
 
 echo "==> Building and starting"
 $SUDO "${COMPOSE[@]}" up -d --build --remove-orphans
+# Only now, so that a switch that failed is not remembered.
+echo "$MODE" > .deploy-mode
 $SUDO "${COMPOSE[@]}" ps
 
 if [ "$MODE" = "sidecar" ]; then

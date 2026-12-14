@@ -1,0 +1,9 @@
+[Unit]
+Description=Install the latest Cindertick release
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=/root
+ExecStart=/usr/local/bin/cindertick-update

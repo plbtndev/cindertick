@@ -188,8 +188,11 @@ On your phone, open that URL with the Tailscale app connected. Log in with the p
 
 - **Update:** run `bash deploy/install.sh` again. It does `git pull` if there's a remote, then rebuilds and restarts.
   It remembers whether you chose `host-tailscale`, so you don't need to repeat that.
+  If `cindertick-update` is installed, run `cindertick-update --now` instead. It installs the latest release, and
+  `deploy/install.sh` then only rebuilds the release you have.
 - **Logs:** `docker logs -f cindertick`
 - **Stop:** `docker stop cindertick`. Stop-loss and take-profit orders stay active on Alpaca.
+  Automatic updates leave a stopped bot alone until you start it again.
 - **Back up:** stop the bot first. The database keeps recent changes in a second file, so copying it while the bot
   runs can give you a broken backup.
 

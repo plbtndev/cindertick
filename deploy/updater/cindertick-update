@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# Installs the latest GitHub release. Run by cindertick-update.timer, or by hand:
+#   cindertick-update          # waits while the US market is open
+#   cindertick-update --now    # installs right away, and retries a version that failed
+# It leaves the bot alone while it is stopped (docker stop cindertick).
+set -euo pipefail
+
+REPO=plbtndev/cindertick
+IMAGE=ghcr.io/plbtndev/cindertick
+DIR=/opt/cindertick
+STATE=/var/lib/cindertick-update
+BACKUPS=/var/backups/cindertick
+
+mkdir -p "$STATE" "$BACKUPS"
+chmod 700 "$BACKUPS"  # the backups contain your keys
+cd "$DIR"
+# deploy/install.sh locks the same folder, so the two never run at the same time.
+exec 9<"$DIR"
+flock -n 9 || { echo "Another update is running."; exit 0; }
+
+NOW="${1:-}"
+
+bot() { docker container inspect -f "{{.$1}}" cindertick 2>/dev/null; }
+
+# A bot that keeps crashing is "restarting". "exited" means that someone stopped it.
+check_bot_is_on() {
+  case "$(bot State.Status)" in
+    running | restarting) ;;
+    "") echo "There is no bot container. Run: bash $DIR/deploy/install.sh"; exit 1 ;;
+    *)
+      echo "The bot is stopped, so $TAG has to wait. Start it with: docker start cindertick"
+      exit 0
+      ;;
+  esac
+}
+
+check_market_is_closed() {
+  [ "$NOW" = "--now" ] && return 0
+  # Without this file, "date" would silently use UTC.
+  [ -f /usr/share/zoneinfo/America/New_York ] || { echo "Install tzdata first."; exit 1; }
+  local day time
+  read -r day time < <(TZ=America/New_York date '+%u %H%M')
+  if [ "$day" -le 5 ] && [ "$((10#$time))" -ge 900 ] && [ "$((10#$time))" -lt 1630 ]; then
+    echo "$TAG is waiting for the US market to close."
+    exit 0
+  fi
+}
+
+compose_up() {
+  COMPOSE_FILE="$FILES" docker compose up "$1" --no-build --remove-orphans
+}
+
+healthy() {
+  local status
+  for _ in $(seq 1 40); do
+    status="$(bot State.Status)"
+    [ "$status" = exited ] && return 1
+    [ "$status" = running ] && [ "$(bot State.Health.Status)" = healthy ] && return 0
+    sleep 3
+  done
+  return 1
+}
+
+runs_new_image() {
+  [ "$(bot Image)" = "$(docker image inspect -f '{{.Id}}' "$IMAGE:$TAG")" ]
+}
+
+# A rollback that was cut off can leave the new container running beside the old files.
+files_are_new() {
+  [ "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$TAG^{commit}")" ] &&
+    [ "$(docker image inspect -f '{{.Id}}' cindertick:latest)" = "$(docker image inspect -f '{{.Id}}' "$IMAGE:$TAG")" ]
+}
+
+install_new() {
+  docker stop cindertick >/dev/null &&
+    (umask 077 && tar czf "$BACKUPS/partial.tgz" data .env) &&
+    mv "$BACKUPS/partial.tgz" "$BACKUPS/before-$TAG-$(date +%Y%m%d-%H%M%S).tgz" &&
+    git checkout -q --detach "refs/tags/$TAG" &&
+    docker tag "$IMAGE:$TAG" cindertick:latest &&
+    compose_up -d && healthy && runs_new_image
+}
+
+finish() {
+  echo "$TAG" >"$STATE/installed"
+  rm -f "$STATE/failed" "$STATE/pending"
+  find "$BACKUPS" -name 'before-*.tgz' -mtime +60 -delete
+  echo "$TAG is running."
+  exit 0
+}
+
+restore_files() {
+  local to="$OLD"
+  # Return to the branch, unless it has moved to other code since.
+  if [ -n "$BRANCH" ] && [ "$(git rev-parse "refs/heads/$BRANCH")" = "$OLD" ]; then to="$BRANCH"; fi
+  git checkout -q "$to" && docker tag cindertick:previous cindertick:latest
+}
+
+# Every step here can be repeated. "pending" is deleted only once the old version is back,
+# so if this fails or is interrupted, the next run tries again.
+roll_back() {
+  local start=-d
+  rm -f "$BACKUPS/partial.tgz"
+  # After the updater stops the bot, its start time stays the same. If the bot is off but was
+  # started since, someone else stopped it, and it must stay off.
+  if [ "$(bot State.Status)" = exited ] && [ "$(bot State.StartedAt)" != "$OLD_START" ]; then
+    start=--no-start
+  else
+    # The disk may be full. That must not keep the bot from starting again.
+    echo "$TAG" >"$STATE/failed" || true
+  fi
+
+  if [ "$(bot Id)" = "$OLD_ID" ]; then
+    # The old container is still there, and starting it needs no disk space.
+    { [ "$start" = --no-start ] || docker start cindertick >/dev/null; } && restore_files
+  else
+    docker logs --tail 30 cindertick || true
+    restore_files && compose_up "$start"
+  fi || { echo "THE BOT MAY NOT BE RUNNING. The next run tries again."; exit 1; }
+  rm -f "$STATE/pending"
+
+  if [ "$start" = --no-start ]; then
+    echo "The previous version is back. You stopped the bot, so it stays off."
+  elif healthy; then
+    echo "The previous version is running again."
+  else
+    echo "THE BOT IS NOT RUNNING. Check: docker logs cindertick"
+  fi
+  exit 1
+}
+
+# An earlier run was cut off, by a reboot for example. Settle that before anything else.
+if [ -f "$STATE/pending" ]; then
+  read -r TAG OLD OLD_ID OLD_START FILES BRANCH <"$STATE/pending"
+  if [ "$TAG" = "$(cat "$STATE/installed" 2>/dev/null || true)" ]; then
+    rm -f "$STATE/pending"  # the update was done, only this file was left
+  fi
+fi
+if [ -f "$STATE/pending" ]; then
+  echo "The update to $TAG was interrupted."
+  if files_are_new && runs_new_image && [ "$(bot Id)" != "$OLD_ID" ] && healthy; then finish; fi
+  echo "Going back to the previous version."
+  roll_back
+fi
+
+TAG="$(curl -fsSL --max-time 30 "https://api.github.com/repos/$REPO/releases/latest" |
+  sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)"
+[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Unexpected version '$TAG'."; exit 1; }
+[ "$TAG" = "$(cat "$STATE/installed" 2>/dev/null || true)" ] && exit 0
+
+if [ "$NOW" != "--now" ] && [ "$TAG" = "$(cat "$STATE/failed" 2>/dev/null || true)" ]; then
+  echo "$TAG failed before. Publish a fixed release, or run: cindertick-update --now"
+  exit 0
+fi
+check_bot_is_on
+check_market_is_closed
+
+if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+  echo "Files in $DIR were changed by hand. Undo that first: git -C $DIR status"
+  exit 1
+fi
+
+# Everything that can fail without touching the running bot comes first.
+docker pull -q "$IMAGE:$TAG"
+git fetch -q origin "refs/tags/$TAG:refs/tags/$TAG"
+OLD="$(git rev-parse HEAD)"
+BRANCH="$(git symbolic-ref -q --short HEAD || true)"
+# The compose file the bot really runs with. .deploy-mode can be wrong after a cut-off switch.
+FILES="$(docker container inspect -f '{{index .Config.Labels "com.docker.compose.project.config_files"}}' cindertick | tr , :)"
+[ -n "$FILES" ] || { echo "The bot was not started with Docker Compose. Run: bash $DIR/deploy/install.sh"; exit 1; }
+OLD_ID="$(bot Id)"
+docker tag "$(bot Image)" cindertick:previous
+
+# The download can take a while, so look again.
+check_bot_is_on
+check_market_is_closed
+
+echo "Installing $TAG"
+OLD_START="$(bot State.StartedAt)"
+echo "$TAG $OLD $OLD_ID $OLD_START $FILES $BRANCH" >"$STATE/pending.new"
+mv "$STATE/pending.new" "$STATE/pending"
+sync "$STATE/pending" "$STATE"
+if install_new; then finish; fi
+echo "$TAG did not start properly. Going back to the previous version."
+roll_back

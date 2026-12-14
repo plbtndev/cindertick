@@ -76,8 +76,17 @@ fi
 
 echo "==> Building and starting"
 $SUDO "${COMPOSE[@]}" up -d --build --remove-orphans
-# This replaces whatever an interrupted cindertick-update left behind.
-$SUDO rm -f /var/lib/cindertick-update/pending
+# An interrupted cindertick-update leaves this file, so that it can go back to the previous
+# version. Delete it only once the bot works.
+PENDING=/var/lib/cindertick-update/pending
+if $SUDO test -f "$PENDING"; then
+  echo "==> An update was interrupted. Checking that the bot works"
+  if $SUDO "${COMPOSE[@]}" up -d --no-build --wait --wait-timeout 120; then
+    $SUDO rm -f "$PENDING"
+  else
+    echo "The bot does not work. The next cindertick-update goes back to the previous version."
+  fi
+fi
 $SUDO "${COMPOSE[@]}" ps
 
 if [ "$MODE" = "sidecar" ]; then

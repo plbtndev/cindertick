@@ -95,8 +95,10 @@ restore_files() {
 roll_back() {
   local start=-d
   rm -f "$BACKUPS/partial.tgz"
-  if [ "$(bot Id)" != "$OLD_ID" ] && [ "$(bot State.Status)" = exited ]; then
-    start=--no-start  # someone stopped the new version, so the old one must stay off too
+  # After the updater stops the bot, its start time stays the same. If the bot is off but was
+  # started since, someone else stopped it, and it must stay off.
+  if [ "$(bot State.Status)" = exited ] && [ "$(bot State.StartedAt)" != "$OLD_START" ]; then
+    start=--no-start
   else
     # The disk may be full. That must not keep the bot from starting again.
     echo "$TAG" >"$STATE/failed" || true
@@ -104,7 +106,7 @@ roll_back() {
 
   if [ "$(bot Id)" = "$OLD_ID" ]; then
     # The old container is still there, and starting it needs no disk space.
-    docker start cindertick >/dev/null && restore_files
+    { [ "$start" = --no-start ] || docker start cindertick >/dev/null; } && restore_files
   else
     docker logs --tail 30 cindertick || true
     restore_files && compose_up "$start"
@@ -123,7 +125,12 @@ roll_back() {
 
 # An earlier run was cut off, by a reboot for example. Settle that before anything else.
 if [ -f "$STATE/pending" ]; then
-  read -r TAG OLD OLD_ID <"$STATE/pending"
+  read -r TAG OLD OLD_ID OLD_START <"$STATE/pending"
+  if [ "$TAG" = "$(cat "$STATE/installed" 2>/dev/null || true)" ]; then
+    rm -f "$STATE/pending"  # the update was done, only this file was left
+  fi
+fi
+if [ -f "$STATE/pending" ]; then
   echo "The update to $TAG was interrupted."
   if runs_new_image && [ "$(bot Id)" != "$OLD_ID" ] && healthy; then finish; fi
   echo "Going back to the previous version."
@@ -159,7 +166,8 @@ check_bot_is_on
 check_market_is_closed
 
 echo "Installing $TAG"
-echo "$TAG $OLD $OLD_ID" >"$STATE/pending.new"
+OLD_START="$(bot State.StartedAt)"
+echo "$TAG $OLD $OLD_ID $OLD_START" >"$STATE/pending.new"
 mv "$STATE/pending.new" "$STATE/pending"
 sync "$STATE/pending" "$STATE"
 if install_new; then finish; fi

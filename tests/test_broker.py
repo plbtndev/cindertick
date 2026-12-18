@@ -307,6 +307,52 @@ def test_close_all_reports_another_order_left_open(b):
     assert "DDD" in b.close_all()["failed"]
 
 
+def sales_that_fill_at_once(t, lag=0, rejected=False):
+    """Market sales leave the open orders on the first read after they are placed. The
+    position goes too, unless `rejected`, but is still listed for `lag` more reads."""
+    get_orders, held, left = t.get_orders, t.get_all_positions, {"sold": False, "lag": 0}
+
+    def orders(filter):
+        out = get_orders(filter)
+        sales = [o for o in t.open if o.type == "market"]
+        if sales:
+            t.open = [o for o in t.open if o not in sales]
+            left.update(sold=not rejected, lag=lag)
+        return out
+
+    def positions():
+        if not left["sold"]:
+            return held()
+        if left["lag"]:
+            left["lag"] -= 1
+            return held()
+        return []
+
+    t.get_orders, t.get_all_positions = orders, positions
+
+
+def test_close_all_waits_for_the_position_list_to_catch_up(b):
+    b.trading.bulk = [bulk("AAA", 200)]
+    sales_that_fill_at_once(b.trading, lag=3)
+    assert b.close_all() == {"submitted": ["AAA"], **CLEAN}
+
+
+def test_close_all_warns_about_a_sale_that_did_not_happen(b):
+    b.trading.bulk = [bulk("AAA", 200)]
+    sales_that_fill_at_once(b.trading, rejected=True)
+    out = b.close_all()
+    assert out["unprotected"] == ["AAA"] and "no stop-loss" in out["failed"]["AAA"]
+
+
+def test_close_all_does_not_warn_about_an_unsold_position_that_kept_its_stop_loss(b):
+    b.trading.bulk = [bulk("AAA", 200)]
+    b.trading.cancel_orders = lambda: None  # the bracket stays
+    b.trading.close_all_positions = lambda cancel_orders: b.trading.liquidate("AAA") and b.trading.bulk
+    sales_that_fill_at_once(b.trading, rejected=True)
+    out = b.close_all()
+    assert out["unprotected"] == [] and "AAA" in out["failed"]
+
+
 def test_close_all_closes_a_short(b):
     b.trading.open = []
     b.trading.held = [position("SSS", "-5")]

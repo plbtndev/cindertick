@@ -7,7 +7,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from alpaca.common.exceptions import APIError
 from alpaca.data.enums import Adjustment, DataFeed
@@ -391,23 +391,28 @@ class Broker:
         except Exception:  # noqa: BLE001
             pass  # fall through to closing one by one
 
-        def still_open() -> list[dict]:
-            """Open orders other than the ones closing positions, once cancellations
-            and fills have had time to come through."""
+        def settled(read: Callable[[], list[dict]]) -> list[dict]:
+            """What `read` still finds once cancellations and fills have had time to come
+            through. Alpaca updates its orders and its positions separately: a sale can
+            show as filled while its position is still listed for a moment."""
             left: list[dict] = []
             for _ in range(CLOSE_ATTEMPTS):
-                orders = self._open_orders_with_legs()
-                held = {p["symbol"]: p for p in self.positions()} if orders else {}
-                left = [o for o in orders if o["symbol"] not in held or not self._closes(o, held[o["symbol"]])]
+                left = read()
                 if not left:
                     break
                 time.sleep(CLOSE_RETRY_SECONDS)
             return left
 
+        def open_orders() -> list[dict]:
+            """Open orders other than the ones closing positions."""
+            orders = self._open_orders_with_legs()
+            held = {p["symbol"]: p for p in self.positions()} if orders else {}
+            return [o for o in orders if o["symbol"] not in held or not self._closes(o, held[o["symbol"]])]
+
         try:
             # A buy can still fill until its cancellation is final, so wait for that
             # before looking at positions. Otherwise its shares could be missed.
-            still_open()
+            settled(open_orders)
             for p in self._not_closing():
                 sym = p["symbol"]
                 try:
@@ -417,10 +422,30 @@ class Broker:
                     failed[sym] = str(e)
                     if e.unprotected:
                         unprotected.append(sym)
-            for o in still_open():  # a failed symbol keeps its own message
+            tried = set(failed)
+            for o in settled(open_orders):  # a failed symbol keeps its own message
                 failed.setdefault(o["symbol"], f"A {o['side']} order is still open")
-            for p in self._not_closing():
-                failed.setdefault(p["symbol"], "The position is still open")
+            left = {p["symbol"] for p in settled(self._not_closing)}
+            for sym in left:  # noted before the next question to Alpaca, which may fail
+                failed.setdefault(sym, "The position is still open")
+            if tried - left:
+                # Gone or being sold after all? An order may have ended during the wait, so ask
+                # again. Orders first: a buy that fills in between then shows as a position.
+                busy = {o["symbol"] for o in open_orders()}
+                busy |= {p["symbol"] for p in self._not_closing()}
+                for sym in tried - left - busy:
+                    del failed[sym]
+                    submitted.add(sym)
+                unprotected = [sym for sym in unprotected if sym in failed]
+            if failed:
+                unprotected = sorted(self.exposed() & set(failed))
+            for sym in unprotected:
+                # The orders cancelled above took its stop-loss with them, or what was put
+                # back covers only a part. The red warning shows just this text, so name it.
+                failed[sym] = (
+                    f"{failed[sym].rstrip('.')}. {sym} is not fully covered by a stop-loss. "
+                    "Close it in the app or Alpaca."
+                )
         except Exception as e:  # noqa: BLE001
             unconfirmed = str(e) or type(e).__name__
         return {

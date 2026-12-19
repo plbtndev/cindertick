@@ -225,7 +225,9 @@ class Engine:
             result = b.close_all()
             bad = {s: result["failed"][s] for s in result["unprotected"]}
             self._set_unprotected({**self.state["unprotected"], **bad})
-            for symbol in result["submitted"]:
+            # What could not be closed is followed too: the next checks drop it once it is
+            # sold or covered by a stop, and warn if it stays neither.
+            for symbol in [*result["submitted"], *result["failed"]]:
                 self._track_close(symbol)
             if not result["unconfirmed"]:
                 self._untrack_close(EVERYTHING)

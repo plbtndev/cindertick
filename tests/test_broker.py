@@ -374,12 +374,62 @@ def test_close_all_drops_a_failure_once_the_position_is_sold(b, order_left):
         assert out == {"submitted": ["AAA"], **CLEAN}
 
 
-def test_close_all_says_when_what_was_put_back_has_no_stop_loss(b):
+def after_the_last_order_wait(b, change):
+    """Run `change` once the final wait for open orders is over, before positions are read."""
+    reads, not_closing = [], b._not_closing
+
+    def read():
+        reads.append(1)
+        if len(reads) == 2:  # the first one is for closing one by one
+            change()
+        return not_closing()
+
+    b._not_closing = read
+
+
+@pytest.mark.parametrize("late_buy", [None, "open", "filled"])
+def test_close_all_looks_again_after_waiting_for_positions(b, late_buy):
+    """The position is sold and its order ends while we wait for the position list. A buy
+    that could not be cancelled may still be open at the next look, or have just filled."""
+    t = b.trading
+    t.bulk, t.close_results, t.submit_results = [bulk("AAA", 500)], [api_error(403)], [api_error(500)] * 10
+    get_orders = t.get_orders
+
+    def next_look(filter):
+        t.get_orders = get_orders
+        if late_buy == "filled":
+            t.held = [position()]
+        return [order(id="b1", side="buy", type="market", qty="10")] if late_buy == "open" else []
+
+    def sold():
+        t.held, t.open, t.get_orders = [], [], next_look
+
+    after_the_last_order_wait(b, sold)
+    out = b.close_all()
+    if late_buy:
+        assert out["submitted"] == [] and "AAA" in out["failed"]
+        assert out["unprotected"] == (["AAA"] if late_buy == "filled" else [])
+    else:
+        assert out == {"submitted": ["AAA"], **CLEAN}
+
+
+def test_close_all_drops_the_warning_once_the_stop_loss_is_back(b):
+    t = b.trading
+    t.bulk, t.close_results, t.submit_results = [bulk("AAA", 500)], [api_error(403)], [api_error(500)] * 10
+    after_the_last_order_wait(b, lambda: t.open.extend(BRACKET))
+    out = b.close_all()
+    assert out["unprotected"] == [] and "AAA" in out["failed"]
+
+
+@pytest.mark.parametrize("held", ["10", "1.5"])
+def test_close_all_says_when_what_was_put_back_has_no_stop_loss(b, held):
+    b.trading.held = [position(qty=held)]
     b.trading.open = [order(id="tp", type="limit", limit_price="12", qty="10")]
     b.trading.bulk, b.trading.close_results = [bulk("AAA", 500)], [api_error(403)]
     out = b.close_all()
     assert out["unprotected"] == ["AAA"]
-    assert "was put back. AAA is not fully covered by a stop-loss" in out["failed"]["AAA"]
+    assert "was put back." in out["failed"]["AAA"]
+    assert "AAA is not fully covered by a stop-loss" in out["failed"]["AAA"]
 
 
 def test_close_all_does_not_warn_about_an_unsold_position_that_kept_its_stop_loss(b):

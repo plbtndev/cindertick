@@ -423,26 +423,29 @@ class Broker:
                     if e.unprotected:
                         unprotected.append(sym)
             tried = set(failed)
-            orders_left = settled(open_orders)
-            for o in orders_left:  # a failed symbol keeps its own message
+            for o in settled(open_orders):  # a failed symbol keeps its own message
                 failed.setdefault(o["symbol"], f"A {o['side']} order is still open")
-            left = sorted({p["symbol"] for p in settled(self._not_closing)})
+            left = {p["symbol"] for p in settled(self._not_closing)}
             for sym in left:  # noted before the next question to Alpaca, which may fail
                 failed.setdefault(sym, "The position is still open")
-            for sym in tried - set(left) - {o["symbol"] for o in orders_left}:
-                del failed[sym]  # gone or being sold after all
-                submitted.add(sym)
-            unprotected = [sym for sym in unprotected if sym in failed]
-            exposed = self.exposed() if left else set()
-            for sym in left:
-                if sym in exposed and sym not in unprotected:
-                    # The orders cancelled above took its stop-loss with them, or what was put
-                    # back covers only a part. The red warning shows just this text, so name it.
-                    failed[sym] = (
-                        f"{failed[sym].rstrip('.')}. {sym} is not fully covered by a stop-loss. "
-                        "Close it in the app or Alpaca."
-                    )
-                    unprotected.append(sym)
+            if tried - left:
+                # Gone or being sold after all? An order may have ended during the wait, so ask
+                # again. Orders first: a buy that fills in between then shows as a position.
+                busy = {o["symbol"] for o in open_orders()}
+                busy |= {p["symbol"] for p in self._not_closing()}
+                for sym in tried - left - busy:
+                    del failed[sym]
+                    submitted.add(sym)
+                unprotected = [sym for sym in unprotected if sym in failed]
+            if failed:
+                unprotected = sorted(self.exposed() & set(failed))
+            for sym in unprotected:
+                # The orders cancelled above took its stop-loss with them, or what was put
+                # back covers only a part. The red warning shows just this text, so name it.
+                failed[sym] = (
+                    f"{failed[sym].rstrip('.')}. {sym} is not fully covered by a stop-loss. "
+                    "Close it in the app or Alpaca."
+                )
         except Exception as e:  # noqa: BLE001
             unconfirmed = str(e) or type(e).__name__
         return {

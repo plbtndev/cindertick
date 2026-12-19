@@ -341,7 +341,45 @@ def test_close_all_warns_about_a_sale_that_did_not_happen(b):
     b.trading.bulk = [bulk("AAA", 200)]
     sales_that_fill_at_once(b.trading, rejected=True)
     out = b.close_all()
-    assert out["unprotected"] == ["AAA"] and "no stop-loss" in out["failed"]["AAA"]
+    assert out["unprotected"] == ["AAA"] and out["submitted"] == []
+    assert "still open. AAA is not fully covered by a stop-loss" in out["failed"]["AAA"]
+
+
+def test_close_all_names_an_unsold_position_when_its_protection_cannot_be_checked(b):
+    b.trading.bulk = [bulk("AAA", 200)]
+    sales_that_fill_at_once(b.trading, rejected=True)
+    b.exposed = lambda: (_ for _ in ()).throw(requests.ReadTimeout("down"))
+    out = b.close_all()
+    assert out["submitted"] == [] and out["failed"] == {"AAA": "The position is still open"}
+    assert out["unconfirmed"] == "down"
+
+
+@pytest.mark.parametrize("order_left", [False, True])
+def test_close_all_drops_a_failure_once_the_position_is_sold(b, order_left):
+    b.trading.bulk, b.trading.close_results = [bulk("AAA", 500)], [api_error(403)]
+    b.trading.submit_results = [api_error(500)] * 10
+    submit = b.trading.submit_order
+
+    def sold_meanwhile(order_data):
+        if len(b.trading.submitted) == 9:  # the last try to put the stop-loss back
+            b.trading.held = []
+            b.trading.open = [order(id="s1", type="limit", limit_price="12", qty="10")] if order_left else []
+        return submit(order_data)
+
+    b.trading.submit_order = sold_meanwhile
+    out = b.close_all()
+    if order_left:  # still needs a look
+        assert out["submitted"] == [] and "AAA" in out["failed"]
+    else:
+        assert out == {"submitted": ["AAA"], **CLEAN}
+
+
+def test_close_all_says_when_what_was_put_back_has_no_stop_loss(b):
+    b.trading.open = [order(id="tp", type="limit", limit_price="12", qty="10")]
+    b.trading.bulk, b.trading.close_results = [bulk("AAA", 500)], [api_error(403)]
+    out = b.close_all()
+    assert out["unprotected"] == ["AAA"]
+    assert "was put back. AAA is not fully covered by a stop-loss" in out["failed"]["AAA"]
 
 
 def test_close_all_does_not_warn_about_an_unsold_position_that_kept_its_stop_loss(b):

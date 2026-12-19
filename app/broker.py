@@ -422,17 +422,26 @@ class Broker:
                     failed[sym] = str(e)
                     if e.unprotected:
                         unprotected.append(sym)
-            for o in settled(open_orders):  # a failed symbol keeps its own message
+            tried = set(failed)
+            orders_left = settled(open_orders)
+            for o in orders_left:  # a failed symbol keeps its own message
                 failed.setdefault(o["symbol"], f"A {o['side']} order is still open")
             left = sorted({p["symbol"] for p in settled(self._not_closing)})
+            for sym in left:  # noted before the next question to Alpaca, which may fail
+                failed.setdefault(sym, "The position is still open")
+            for sym in tried - set(left) - {o["symbol"] for o in orders_left}:
+                del failed[sym]  # gone or being sold after all
+                submitted.add(sym)
+            unprotected = [sym for sym in unprotected if sym in failed]
             exposed = self.exposed() if left else set()
             for sym in left:
-                if sym not in exposed:  # its stop-loss is still there
-                    failed.setdefault(sym, "The position is still open")
-                    continue
-                # The orders cancelled above took its stop-loss with them.
-                failed.setdefault(sym, "The position is still open, with no stop-loss. Close it in the app or Alpaca")
-                if sym not in unprotected:
+                if sym in exposed and sym not in unprotected:
+                    # The orders cancelled above took its stop-loss with them, or what was put
+                    # back covers only a part. The red warning shows just this text, so name it.
+                    failed[sym] = (
+                        f"{failed[sym].rstrip('.')}. {sym} is not fully covered by a stop-loss. "
+                        "Close it in the app or Alpaca."
+                    )
                     unprotected.append(sym)
         except Exception as e:  # noqa: BLE001
             unconfirmed = str(e) or type(e).__name__

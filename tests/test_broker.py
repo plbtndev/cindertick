@@ -93,6 +93,11 @@ class FakeClient:
         self.submitted.append(order_data)
         return self._give(self.submit_results.pop(0)) if self.submit_results else order(id="new")
 
+    @staticmethod
+    def get_clock():
+        """Alpaca's time, a little behind ours: orders made by a test just before count as later."""
+        return NS(timestamp=datetime.now(timezone.utc) - timedelta(seconds=10))
+
     def get_order_by_client_id(self, cid):
         if self.by_client_id is None:
             raise api_error(404)
@@ -426,7 +431,7 @@ def late_buy(qty="5"):
                  submitted_at=at, filled_at=at)
 
 
-@pytest.mark.parametrize("sale", [None, "too small", "too early", "late buy"])
+@pytest.mark.parametrize("sale", [None, "too small", "too early", "late buy", "before the read", "no clock"])
 def test_close_all_keeps_the_warning_for_shares_that_vanish_unsold(b, sale):
     """The position list may lag behind, also for shares that just arrived: not seeing a
     position proves nothing. Only sales of all its shares, and of those bought since, do."""
@@ -437,11 +442,40 @@ def test_close_all_keeps_the_warning_for_shares_that_vanish_unsold(b, sale):
         "too small": [filled_sale("9")],
         "too early": [filled_sale(minutes_ago=5)],
         "late buy": [filled_sale("10"), late_buy("5")],  # its 5 shares aren't listed yet
+        # 5 of the 10 sold just before the read, which saw the other 5; a late buy adds 5
+        "before the read": [filled_sale("5", minutes_ago=0.5), late_buy("5"), filled_sale("5")],
+        "no clock": [filled_sale("10")],
     }[sale]
+    if sale == "before the read":
+        t.held = [position(qty="5")]
+    if sale == "no clock":
+        t.get_clock = lambda: (_ for _ in ()).throw(requests.ReadTimeout("down"))
     after_the_last_order_wait(b, lambda: setattr(t, "held", []) or setattr(t, "open", found))
     out = b.close_all()
     assert out["submitted"] == [] and out["unprotected"] == ["AAA"]
     assert "AAA is not fully covered by a stop-loss" in out["failed"]["AAA"]
+
+
+def test_close_all_does_not_count_a_sale_that_the_position_check_already_saw(b):
+    """5 of 10 shares sell just as the positions are read, so the read shows 5. Then a late
+    buy of 5 fills and 5 more sell: 5 shares are left, which the list doesn't show yet."""
+    t = b.trading
+    t.bulk, t.close_results, t.submit_results = [bulk("AAA", 500)], [api_error(403)], [api_error(500)] * 10
+    t.get_clock = lambda: NS(timestamp=datetime.now(timezone.utc))  # exactly Alpaca's time
+    reads = []
+
+    def positions():
+        if not reads:  # the sale is just in time for this read
+            t.open.append(filled_sale("5"))
+            t.held = [position(qty="5")]
+        reads.append(1)
+        return t.held
+
+    t.get_all_positions = positions
+    later = [late_buy("5"), filled_sale("5", minutes_ago=-0.01)]
+    after_the_last_order_wait(b, lambda: setattr(t, "held", []) or t.open.extend(later))
+    out = b.close_all()
+    assert out["submitted"] == [] and out["unprotected"] == ["AAA"]
 
 
 def test_close_all_drops_a_failure_once_the_late_shares_are_sold_too(b):

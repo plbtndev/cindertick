@@ -415,7 +415,9 @@ class Broker:
             # before looking at positions. Otherwise its shares could be missed.
             settled(open_orders)
             seen: dict[str, dict] = {}  # positions that failed to close, as they were
-            for p in self._not_closing():
+            unsold = self._not_closing()
+            read_at = self._now()  # after the read: a sale it may not show must not count
+            for p in unsold:
                 sym = p["symbol"]
                 seen[sym] = p
                 try:
@@ -459,7 +461,9 @@ class Broker:
                 for sym in tried - left - busy:
                     # Not listed proves nothing: the list may lag behind, also for shares that
                     # just arrived. Only sales of all the shares, and of any bought since, do.
-                    if sym in listed or self._sold_since(seen[sym], started) >= abs(seen[sym]["qty"] or 0):
+                    if sym in listed or (
+                        read_at and self._sold_since(seen[sym], read_at, started) >= abs(seen[sym]["qty"] or 0)
+                    ):
                         del failed[sym]
                         submitted.add(sym)
                     else:
@@ -484,17 +488,28 @@ class Broker:
             "unconfirmed": unconfirmed,
         }
 
-    def _sold_since(self, position: dict, since: datetime) -> float:
-        """Shares of this position sold (bought back, for a short) since `since`, minus any
-        added since. A buy counts with all its shares, even if some came earlier: too few
-        only keeps a warning longer."""
+    def _now(self) -> Optional[datetime]:
+        """Alpaca's time, which its order times use. None if it can't be read."""
+        try:
+            return self.trading.get_clock().timestamp
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _sold_since(self, position: dict, sold_after: datetime, bought_after: datetime) -> float:
+        """Shares of this position sold (bought back, for a short) since it was read, minus
+        any added since `bought_after`. Every doubt counts against a sale: only sales that
+        ended after `sold_after` count, while buys count from earlier and with all their
+        shares, even if some came before. Too few only keeps a warning longer."""
         closing = "buy" if position["side"] == "short" else "sell"
-        orders, _ = self._history(position["symbol"], "", since - ORDER_LIFETIME)
+        orders, _ = self._history(position["symbol"], "", bought_after - ORDER_LIFETIME)
         net = 0.0
         for o in orders:
             qty = o["filled_qty"] or 0
-            if o["status"] not in ENDED or (o["ended_at"] and datetime.fromisoformat(o["ended_at"]) >= since):
-                net += qty if o["side"] == closing else -qty
+            ended = datetime.fromisoformat(o["ended_at"]) if o["ended_at"] and o["status"] in ENDED else None
+            if o["side"] == closing:
+                net += qty if ended and ended >= sold_after else 0
+            elif ended is None or ended >= bought_after:
+                net -= qty
         return net
 
     def cancel_order(self, order_id: str) -> None:

@@ -497,9 +497,10 @@ class Broker:
 
     def _sold_since(self, position: dict, sold_after: datetime, bought_after: datetime) -> float:
         """Shares of this position sold (bought back, for a short) since it was read, minus
-        any added since `bought_after`. Every doubt counts against a sale: only sales that
-        ended after `sold_after` count, while buys count from earlier and with all their
-        shares, even if some came before. Too few only keeps a warning longer."""
+        any added since `bought_after`. Every doubt counts against a sale: only ended sales
+        placed after `sold_after` count, as an order's filled shares have no times and some
+        may have sold before. Buys count from earlier and with all their shares, even if
+        some came before. Too few only keeps a warning longer."""
         closing = "buy" if position["side"] == "short" else "sell"
         orders, _ = self._history(position["symbol"], "", bought_after - ORDER_LIFETIME)
         net = 0.0
@@ -507,7 +508,8 @@ class Broker:
             qty = o["filled_qty"] or 0
             ended = datetime.fromisoformat(o["ended_at"]) if o["ended_at"] and o["status"] in ENDED else None
             if o["side"] == closing:
-                net += qty if ended and ended >= sold_after else 0
+                placed = datetime.fromisoformat(o["submitted_at"]) if o["submitted_at"] else None
+                net += qty if ended and placed and placed >= sold_after else 0
             elif ended is None or ended >= bought_after:
                 net -= qty
         return net

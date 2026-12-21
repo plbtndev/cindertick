@@ -431,7 +431,9 @@ def late_buy(qty="5"):
                  submitted_at=at, filled_at=at)
 
 
-@pytest.mark.parametrize("sale", [None, "too small", "too early", "late buy", "before the read", "no clock"])
+@pytest.mark.parametrize(
+    "sale", [None, "too small", "too early", "late buy", "before the read", "partly before the read", "no clock"]
+)
 def test_close_all_keeps_the_warning_for_shares_that_vanish_unsold(b, sale):
     """The position list may lag behind, also for shares that just arrived: not seeing a
     position proves nothing. Only sales of all its shares, and of those bought since, do."""
@@ -444,9 +446,13 @@ def test_close_all_keeps_the_warning_for_shares_that_vanish_unsold(b, sale):
         "late buy": [filled_sale("10"), late_buy("5")],  # its 5 shares aren't listed yet
         # 5 of the 10 sold just before the read, which saw the other 5; a late buy adds 5
         "before the read": [filled_sale("5", minutes_ago=0.5), late_buy("5"), filled_sale("5")],
+        # placed before the read, which saw 5 of the 10 sold; cancelled after it
+        "partly before the read": [order(id="part", type="market", status="canceled", filled_qty="5",
+                                         submitted_at=datetime.now(timezone.utc) - timedelta(seconds=30),
+                                         canceled_at=datetime.now(timezone.utc))],
         "no clock": [filled_sale("10")],
     }[sale]
-    if sale == "before the read":
+    if sale in ("before the read", "partly before the read"):
         t.held = [position(qty="5")]
     if sale == "no clock":
         t.get_clock = lambda: (_ for _ in ()).throw(requests.ReadTimeout("down"))

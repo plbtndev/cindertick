@@ -373,6 +373,7 @@ class Broker:
         failed: dict[str, str] = {}
         unprotected: list[str] = []
         unconfirmed: Optional[str] = None
+        started = datetime.now(timezone.utc) - READ_MARGIN  # Alpaca's clock may differ from ours
         before: list[dict] = []
         try:
             before = self._open_orders_with_legs()
@@ -413,8 +414,10 @@ class Broker:
             # A buy can still fill until its cancellation is final, so wait for that
             # before looking at positions. Otherwise its shares could be missed.
             settled(open_orders)
+            seen: dict[str, dict] = {}  # positions that failed to close, as they were
             for p in self._not_closing():
                 sym = p["symbol"]
+                seen[sym] = p
                 try:
                     self._close_or_protect(sym, [o for o in before if o["symbol"] == sym])
                     submitted.add(sym)
@@ -425,20 +428,46 @@ class Broker:
             tried = set(failed)
             for o in settled(open_orders):  # a failed symbol keeps its own message
                 failed.setdefault(o["symbol"], f"A {o['side']} order is still open")
-            left = {p["symbol"] for p in settled(self._not_closing)}
+            last: list[dict] = []
+
+            def not_closing() -> list[dict]:
+                last[:] = self._not_closing()
+                return last
+
+            try:
+                left = {p["symbol"] for p in settled(not_closing)}
+            except Exception:
+                for p in last:  # what Alpaca did answer is still true
+                    failed.setdefault(p["symbol"], "The position is still open")
+                raise
             for sym in left:  # noted before the next question to Alpaca, which may fail
                 failed.setdefault(sym, "The position is still open")
+            unproven: set[str] = set()
             if tried - left:
-                # Gone or being sold after all? An order may have ended during the wait, so ask
-                # again. Orders first: a buy that fills in between then shows as a position.
+                # Sold after all? An order may have ended during the wait, so ask again.
+                # Orders first: a buy that fills in between then shows as a position.
                 busy = {o["symbol"] for o in open_orders()}
-                busy |= {p["symbol"] for p in self._not_closing()}
+                held = self.positions()
+                orders = self._open_orders_with_legs() if held else []
+                busy |= {
+                    p["symbol"]
+                    for p in held
+                    if self._remaining([o for o in orders if o["symbol"] == p["symbol"] and self._closes(o, p)])
+                    < abs(p["qty"] or 0)
+                }
+                listed = {p["symbol"] for p in held}  # and being sold, as it is not busy
                 for sym in tried - left - busy:
-                    del failed[sym]
-                    submitted.add(sym)
+                    # Not listed proves nothing: the list may lag behind, also for shares that
+                    # just arrived. Only a filled sale of all the shares does.
+                    if sym in listed or self._sold_since(seen[sym], started) >= abs(seen[sym]["qty"] or 0):
+                        del failed[sym]
+                        submitted.add(sym)
+                    else:
+                        unproven.add(sym)
                 unprotected = [sym for sym in unprotected if sym in failed]
             if failed:
-                unprotected = sorted(self.exposed() & set(failed))
+                # Unlisted shares can't be looked at, so a warning about them stays.
+                unprotected = sorted((self.exposed() & set(failed)) | (unproven & set(unprotected)))
             for sym in unprotected:
                 # The orders cancelled above took its stop-loss with them, or what was put
                 # back covers only a part. The red warning shows just this text, so name it.
@@ -454,6 +483,16 @@ class Broker:
             "unprotected": unprotected,
             "unconfirmed": unconfirmed,
         }
+
+    def _sold_since(self, position: dict, since: datetime) -> float:
+        """Shares of this position sold (or bought back, for a short) since `since`."""
+        side = "buy" if position["side"] == "short" else "sell"
+        orders, _ = self._history(position["symbol"], "", since - ORDER_LIFETIME)
+        return sum(
+            o["filled_qty"] or 0
+            for o in orders
+            if o["side"] == side and o["filled_at"] and datetime.fromisoformat(o["filled_at"]) >= since
+        )
 
     def cancel_order(self, order_id: str) -> None:
         self.trading.cancel_order_by_id(order_id)

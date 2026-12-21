@@ -354,6 +354,12 @@ def test_close_all_names_an_unsold_position_when_its_protection_cannot_be_checke
     assert out["unconfirmed"] == "down"
 
 
+def filled_sale(qty="10", minutes_ago=0):
+    at = datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
+    return order(id=f"sold-{qty}-{minutes_ago}", type="market", status="filled", filled_qty=qty,
+                 submitted_at=at, filled_at=at)
+
+
 @pytest.mark.parametrize("order_left", [False, True])
 def test_close_all_drops_a_failure_once_the_position_is_sold(b, order_left):
     b.trading.bulk, b.trading.close_results = [bulk("AAA", 500)], [api_error(403)]
@@ -363,7 +369,8 @@ def test_close_all_drops_a_failure_once_the_position_is_sold(b, order_left):
     def sold_meanwhile(order_data):
         if len(b.trading.submitted) == 9:  # the last try to put the stop-loss back
             b.trading.held = []
-            b.trading.open = [order(id="s1", type="limit", limit_price="12", qty="10")] if order_left else []
+            left = order(id="s1", type="limit", limit_price="12", qty="10")
+            b.trading.open = [left] if order_left else [filled_sale()]
         return submit(order_data)
 
     b.trading.submit_order = sold_meanwhile
@@ -402,7 +409,7 @@ def test_close_all_looks_again_after_waiting_for_positions(b, late_buy):
         return [order(id="b1", side="buy", type="market", qty="10")] if late_buy == "open" else []
 
     def sold():
-        t.held, t.open, t.get_orders = [], [], next_look
+        t.held, t.open, t.get_orders = [], [filled_sale()], next_look
 
     after_the_last_order_wait(b, sold)
     out = b.close_all()
@@ -411,6 +418,41 @@ def test_close_all_looks_again_after_waiting_for_positions(b, late_buy):
         assert out["unprotected"] == (["AAA"] if late_buy == "filled" else [])
     else:
         assert out == {"submitted": ["AAA"], **CLEAN}
+
+
+@pytest.mark.parametrize("sale", [None, "too small", "too early"])
+def test_close_all_keeps_the_warning_for_shares_that_vanish_unsold(b, sale):
+    """The position list may lag behind, also for shares that just arrived: not seeing a
+    position proves nothing. Only a filled sale of all its shares does."""
+    t = b.trading
+    t.bulk, t.close_results, t.submit_results = [bulk("AAA", 500)], [api_error(403)], [api_error(500)] * 10
+    found = {None: [], "too small": [filled_sale("9")], "too early": [filled_sale(minutes_ago=5)]}[sale]
+    after_the_last_order_wait(b, lambda: setattr(t, "held", []) or setattr(t, "open", found))
+    out = b.close_all()
+    assert out["submitted"] == [] and out["unprotected"] == ["AAA"]
+    assert "AAA is not fully covered by a stop-loss" in out["failed"]["AAA"]
+
+
+def test_close_all_keeps_what_the_position_list_showed_before_it_stopped_answering(b):
+    t = b.trading
+    t.bulk = [bulk("AAA", 200)]
+    sales_that_fill_at_once(t, rejected=True)
+    after_the_last_order_wait(b, lambda: setattr(b, "_not_closing", failing_after_one(b._not_closing)))
+    out = b.close_all()
+    assert out["submitted"] == [] and out["failed"] == {"AAA": "The position is still open"}
+    assert out["unconfirmed"] == "down"
+
+
+def failing_after_one(read):
+    calls = []
+
+    def once():
+        calls.append(1)
+        if len(calls) > 1:
+            raise requests.ReadTimeout("down")
+        return read()
+
+    return once
 
 
 def test_close_all_drops_the_warning_once_the_stop_loss_is_back(b):

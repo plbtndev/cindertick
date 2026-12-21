@@ -808,6 +808,22 @@ def test_close_all_follows_what_it_could_not_close(make_engine, sold_later):
         assert not eng._unsettled()  # nothing left to follow
 
 
+def test_warning_stays_while_a_late_buy_is_followed(make_engine):
+    """Close all left AAA without a stop-loss, and a late buy of ours may have shares that
+    the position list doesn't show yet. An empty list must not end the warning then."""
+    b = FakeBroker({"AAA": FLAT}, positions=[pos("AAA")])
+    eng, _ = make_engine(b)
+    b.close_all = lambda: {"submitted": [], "failed": {"AAA": "no stop"}, "unprotected": ["AAA"], "unconfirmed": None}
+    eng._save_intent("bot-AAA-late", {"symbol": "AAA", "qty": 5, "ts": time.time(), "tp": None, "sl": None})
+    eng.close_all()
+    b._positions = []
+    eng.settle()  # Alpaca doesn't know the buy yet: still followed
+    assert "AAA" in eng.state["unprotected"]
+    eng._save_intent("bot-AAA-late", None)
+    eng.settle()
+    assert eng.state["unprotected"] == {}
+
+
 def test_stop_that_relies_on_a_waiting_sale_is_followed(make_engine):
     b = FakeBroker({"AAA": FLAT}, positions=[pos("AAA")])
     eng, _ = make_engine(b)

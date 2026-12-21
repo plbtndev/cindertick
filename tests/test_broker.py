@@ -420,17 +420,36 @@ def test_close_all_looks_again_after_waiting_for_positions(b, late_buy):
         assert out == {"submitted": ["AAA"], **CLEAN}
 
 
-@pytest.mark.parametrize("sale", [None, "too small", "too early"])
+def late_buy(qty="5"):
+    at = datetime.now(timezone.utc)
+    return order(id="late", side="buy", type="market", status="filled", filled_qty=qty,
+                 submitted_at=at, filled_at=at)
+
+
+@pytest.mark.parametrize("sale", [None, "too small", "too early", "late buy"])
 def test_close_all_keeps_the_warning_for_shares_that_vanish_unsold(b, sale):
     """The position list may lag behind, also for shares that just arrived: not seeing a
-    position proves nothing. Only a filled sale of all its shares does."""
+    position proves nothing. Only sales of all its shares, and of those bought since, do."""
     t = b.trading
     t.bulk, t.close_results, t.submit_results = [bulk("AAA", 500)], [api_error(403)], [api_error(500)] * 10
-    found = {None: [], "too small": [filled_sale("9")], "too early": [filled_sale(minutes_ago=5)]}[sale]
+    found = {
+        None: [],
+        "too small": [filled_sale("9")],
+        "too early": [filled_sale(minutes_ago=5)],
+        "late buy": [filled_sale("10"), late_buy("5")],  # its 5 shares aren't listed yet
+    }[sale]
     after_the_last_order_wait(b, lambda: setattr(t, "held", []) or setattr(t, "open", found))
     out = b.close_all()
     assert out["submitted"] == [] and out["unprotected"] == ["AAA"]
     assert "AAA is not fully covered by a stop-loss" in out["failed"]["AAA"]
+
+
+def test_close_all_drops_a_failure_once_the_late_shares_are_sold_too(b):
+    t = b.trading
+    t.bulk, t.close_results, t.submit_results = [bulk("AAA", 500)], [api_error(403)], [api_error(500)] * 10
+    found = [late_buy("5"), filled_sale("15")]
+    after_the_last_order_wait(b, lambda: setattr(t, "held", []) or setattr(t, "open", found))
+    assert b.close_all() == {"submitted": ["AAA"], **CLEAN}
 
 
 def test_close_all_keeps_what_the_position_list_showed_before_it_stopped_answering(b):

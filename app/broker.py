@@ -458,7 +458,7 @@ class Broker:
                 listed = {p["symbol"] for p in held}  # and being sold, as it is not busy
                 for sym in tried - left - busy:
                     # Not listed proves nothing: the list may lag behind, also for shares that
-                    # just arrived. Only a filled sale of all the shares does.
+                    # just arrived. Only sales of all the shares, and of any bought since, do.
                     if sym in listed or self._sold_since(seen[sym], started) >= abs(seen[sym]["qty"] or 0):
                         del failed[sym]
                         submitted.add(sym)
@@ -485,14 +485,17 @@ class Broker:
         }
 
     def _sold_since(self, position: dict, since: datetime) -> float:
-        """Shares of this position sold (or bought back, for a short) since `since`."""
-        side = "buy" if position["side"] == "short" else "sell"
+        """Shares of this position sold (bought back, for a short) since `since`, minus any
+        added since. A buy counts with all its shares, even if some came earlier: too few
+        only keeps a warning longer."""
+        closing = "buy" if position["side"] == "short" else "sell"
         orders, _ = self._history(position["symbol"], "", since - ORDER_LIFETIME)
-        return sum(
-            o["filled_qty"] or 0
-            for o in orders
-            if o["side"] == side and o["filled_at"] and datetime.fromisoformat(o["filled_at"]) >= since
-        )
+        net = 0.0
+        for o in orders:
+            qty = o["filled_qty"] or 0
+            if o["status"] not in ENDED or (o["ended_at"] and datetime.fromisoformat(o["ended_at"]) >= since):
+                net += qty if o["side"] == closing else -qty
+        return net
 
     def cancel_order(self, order_id: str) -> None:
         self.trading.cancel_order_by_id(order_id)

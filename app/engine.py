@@ -311,8 +311,8 @@ class Engine:
         self.ensure_account()  # the warnings may belong to another one
         with self._trade_lock:
             held = {p["symbol"] for p in b.positions()}
-            # Shares we know were bought count as held before the position list shows them.
-            held |= {i["symbol"] for i in self._intents().values() if i.get("partial")}
+            # A buy we still follow may have shares that the position list doesn't show yet.
+            held |= {i["symbol"] for i in self._intents().values()}
             safe = b.stop_protected()
             self._set_unprotected({s: m for s, m in self.state["unprotected"].items() if s in held and s not in safe})
 

@@ -93,6 +93,11 @@ class FakeClient:
         self.submitted.append(order_data)
         return self._give(self.submit_results.pop(0)) if self.submit_results else order(id="new")
 
+    @staticmethod
+    def get_clock():
+        """Alpaca's time, a little behind ours: orders made by a test just before count as later."""
+        return NS(timestamp=datetime.now(timezone.utc) - timedelta(seconds=10))
+
     def get_order_by_client_id(self, cid):
         if self.by_client_id is None:
             raise api_error(404)
@@ -305,6 +310,326 @@ def test_close_all_reports_another_order_left_open(b):
     b.trading.open = [order(id="s1", symbol="DDD", type="limit", limit_price="5", qty="1")]
     b.trading.cancel_orders = lambda: None
     assert "DDD" in b.close_all()["failed"]
+
+
+def sales_that_fill_at_once(t, lag=0, rejected=False):
+    """Market sales leave the open orders on the first read after they are placed. The
+    position goes too, unless `rejected`, but is still listed for `lag` more reads."""
+    get_orders, held, left = t.get_orders, t.get_all_positions, {"sold": False, "lag": 0}
+
+    def orders(filter):
+        out = get_orders(filter)
+        sales = [o for o in t.open if o.type == "market"]
+        if sales:
+            t.open = [o for o in t.open if o not in sales]
+            left.update(sold=not rejected, lag=lag)
+        return out
+
+    def positions():
+        if not left["sold"]:
+            return held()
+        if left["lag"]:
+            left["lag"] -= 1
+            return held()
+        return []
+
+    t.get_orders, t.get_all_positions = orders, positions
+
+
+def test_close_all_waits_for_the_position_list_to_catch_up(b):
+    b.trading.bulk = [bulk("AAA", 200)]
+    sales_that_fill_at_once(b.trading, lag=3)
+    assert b.close_all() == {"submitted": ["AAA"], **CLEAN}
+
+
+def test_close_all_warns_about_a_sale_that_did_not_happen(b):
+    b.trading.bulk = [bulk("AAA", 200)]
+    sales_that_fill_at_once(b.trading, rejected=True)
+    out = b.close_all()
+    assert out["unprotected"] == ["AAA"] and out["submitted"] == []
+    assert "still open. AAA is not fully covered by a stop-loss" in out["failed"]["AAA"]
+
+
+def test_close_all_names_an_unsold_position_when_its_protection_cannot_be_checked(b):
+    b.trading.bulk = [bulk("AAA", 200)]
+    sales_that_fill_at_once(b.trading, rejected=True)
+    b._exposure = lambda: (_ for _ in ()).throw(requests.ReadTimeout("down"))
+    out = b.close_all()
+    assert out["submitted"] == [] and out["failed"] == {"AAA": "The position is still open"}
+    assert out["unconfirmed"] == "down"
+
+
+def filled_sale(qty="10", minutes_ago=0):
+    at = datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
+    return order(id=f"sold-{qty}-{minutes_ago}", type="market", status="filled", filled_qty=qty,
+                 submitted_at=at, filled_at=at)
+
+
+@pytest.mark.parametrize("order_left", [False, True])
+def test_close_all_drops_a_failure_once_the_position_is_sold(b, order_left):
+    b.trading.bulk, b.trading.close_results = [bulk("AAA", 500)], [api_error(403)]
+    b.trading.submit_results = [api_error(500)] * 10
+    submit = b.trading.submit_order
+
+    def sold_meanwhile(order_data):
+        if len(b.trading.submitted) == 9:  # the last try to put the stop-loss back
+            b.trading.held = []
+            left = order(id="s1", type="limit", limit_price="12", qty="10")
+            b.trading.open = [left] if order_left else [filled_sale()]
+        return submit(order_data)
+
+    b.trading.submit_order = sold_meanwhile
+    out = b.close_all()
+    if order_left:  # still needs a look
+        assert out["submitted"] == [] and "AAA" in out["failed"]
+    else:
+        assert out == {"submitted": ["AAA"], **CLEAN}
+
+
+def after_the_last_order_wait(b, change):
+    """Run `change` once the final wait for open orders is over, before positions are read."""
+    reads, not_closing = [], b._not_closing
+
+    def read():
+        reads.append(1)
+        if len(reads) == 2:  # the first one is for closing one by one
+            change()
+        return not_closing()
+
+    b._not_closing = read
+
+
+@pytest.mark.parametrize("late_buy", [None, "open", "filled"])
+def test_close_all_looks_again_after_waiting_for_positions(b, late_buy):
+    """The position is sold and its order ends while we wait for the position list. A buy
+    that could not be cancelled may still be open at the next look, or have just filled."""
+    t = b.trading
+    t.bulk, t.close_results, t.submit_results = [bulk("AAA", 500)], [api_error(403)], [api_error(500)] * 10
+    get_orders = t.get_orders
+
+    def next_look(filter):
+        t.get_orders = get_orders
+        if late_buy == "filled":
+            t.held = [position()]
+        return [order(id="b1", side="buy", type="market", qty="10")] if late_buy == "open" else []
+
+    def sold():
+        t.held, t.open, t.get_orders = [], [filled_sale()], next_look
+
+    after_the_last_order_wait(b, sold)
+    out = b.close_all()
+    if late_buy:
+        assert out["submitted"] == [] and "AAA" in out["failed"]
+        assert out["unprotected"] == ["AAA"]  # its shares may not be listed yet
+    else:
+        assert out == {"submitted": ["AAA"], **CLEAN}
+
+
+def late_buy(qty="5", minutes_ago=0):
+    at = datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
+    return order(id="late", side="buy", type="market", status="filled", filled_qty=qty,
+                 submitted_at=at, filled_at=at)
+
+
+@pytest.mark.parametrize(
+    "sale",
+    [None, "too small", "too early", "late buy", "before the read", "partly before the read", "no clock",
+     "no clock at first", "clocks apart"],
+)
+def test_close_all_keeps_the_warning_for_shares_that_vanish_unsold(b, sale):
+    """The position list may lag behind, also for shares that just arrived: not seeing a
+    position proves nothing. Only sales of all its shares, and of those bought since, do."""
+    t = b.trading
+    t.bulk, t.close_results, t.submit_results = [bulk("AAA", 500)], [api_error(403)], [api_error(500)] * 10
+    found = {
+        None: [],
+        "too small": [filled_sale("9")],
+        "too early": [filled_sale(minutes_ago=5)],
+        "late buy": [filled_sale("10"), late_buy("5")],  # its 5 shares aren't listed yet
+        # 5 of the 10 sold just before the read, which saw the other 5; a late buy adds 5
+        "before the read": [filled_sale("5", minutes_ago=0.5), late_buy("5"), filled_sale("5")],
+        # placed before the read, which saw 5 of the 10 sold; cancelled after it
+        "partly before the read": [order(id="part", type="market", status="canceled", filled_qty="5",
+                                         submitted_at=datetime.now(timezone.utc) - timedelta(seconds=30),
+                                         canceled_at=datetime.now(timezone.utc))],
+        "no clock": [filled_sale("10")],
+        "no clock at first": [filled_sale("10")],  # when the sales were sent
+        # Alpaca's clock is 5 minutes behind ours: the late buy is recent on its clock
+        "clocks apart": [filled_sale("10", minutes_ago=4.99), late_buy("5", minutes_ago=5)],
+    }[sale]
+    if sale in ("before the read", "partly before the read"):
+        t.held = [position(qty="5")]
+    if sale == "no clock":
+        t.get_clock = lambda: (_ for _ in ()).throw(requests.ReadTimeout("down"))
+    if sale == "no clock at first":
+        t.get_clock = failing_first(t.get_clock)
+    if sale == "clocks apart":
+        t.get_clock = lambda: NS(timestamp=datetime.now(timezone.utc) - timedelta(minutes=5))
+    after_the_last_order_wait(b, lambda: setattr(t, "held", []) or setattr(t, "open", found))
+    out = b.close_all()
+    assert out["submitted"] == [] and out["unprotected"] == ["AAA"] and out["unconfirmed"] is None
+    assert "AAA is not fully covered by a stop-loss" in out["failed"]["AAA"]
+
+
+def test_close_all_does_not_count_a_sale_that_the_position_check_already_saw(b):
+    """5 of 10 shares sell just as the positions are read, so the read shows 5. Then a late
+    buy of 5 fills and 5 more sell: 5 shares are left, which the list doesn't show yet."""
+    t = b.trading
+    t.bulk, t.close_results, t.submit_results = [bulk("AAA", 500)], [api_error(403)], [api_error(500)] * 10
+    t.get_clock = lambda: NS(timestamp=datetime.now(timezone.utc))  # exactly Alpaca's time
+    reads = []
+
+    def positions():
+        if not reads:  # the sale is just in time for this read
+            t.open.append(filled_sale("5"))
+            t.held = [position(qty="5")]
+        reads.append(1)
+        return t.held
+
+    t.get_all_positions = positions
+    later = [late_buy("5"), filled_sale("5", minutes_ago=-0.01)]
+    after_the_last_order_wait(b, lambda: setattr(t, "held", []) or t.open.extend(later))
+    out = b.close_all()
+    assert out["submitted"] == [] and out["unprotected"] == ["AAA"]
+
+
+def test_close_all_drops_a_failure_once_the_late_shares_are_sold_too(b):
+    t = b.trading
+    t.bulk, t.close_results, t.submit_results = [bulk("AAA", 500)], [api_error(403)], [api_error(500)] * 10
+    found = [late_buy("5"), filled_sale("15")]
+    after_the_last_order_wait(b, lambda: setattr(t, "held", []) or setattr(t, "open", found))
+    assert b.close_all() == {"submitted": ["AAA"], **CLEAN}
+
+
+@pytest.mark.parametrize("late", [None, "5", "filled meanwhile"])
+def test_close_all_counts_late_shares_against_a_sale_of_what_is_listed(b, late):
+    """The position is still listed and an order sells all of what the list shows, but
+    shares that a late buy added may not be listed yet. The sale may also fill between
+    the look at open orders and the one at past orders: it counts once."""
+    t = b.trading
+    t.bulk, t.close_results, t.submit_results = [bulk("AAA", 500)], [api_error(403)], [api_error(500)] * 10
+    sale = order(id="s1", type="market", qty="10", submitted_at=datetime.now(timezone.utc))
+    found = [sale] + ([late_buy("5")] if late else [])
+    after_the_last_order_wait(b, lambda: setattr(t, "open", found))
+    if late == "filled meanwhile":
+        history = b._history
+
+        def filled_first(*args):
+            sale.status, sale.filled_qty, sale.filled_at = "filled", "10", datetime.now(timezone.utc)
+            return history(*args)
+
+        b._history = filled_first
+    out = b.close_all()
+    if late:
+        assert out["submitted"] == [] and out["unprotected"] == ["AAA"]
+        assert "AAA is not fully covered by a stop-loss" in out["failed"]["AAA"]
+    else:
+        assert out == {"submitted": ["AAA"], **CLEAN}
+
+
+def test_close_all_keeps_the_warning_when_the_position_is_gone_from_the_last_look(b):
+    """Still listed while we wait, gone from the list when its stop-loss is looked at:
+    that proves neither a sale nor a stop-loss."""
+    t = b.trading
+    t.bulk, t.close_results, t.submit_results = [bulk("AAA", 500)], [api_error(403)], [api_error(500)] * 10
+    reads, not_closing = [], b._not_closing
+
+    def read():
+        reads.append(1)
+        out = not_closing()
+        if len(reads) == 1 + broker_mod.CLOSE_ATTEMPTS:  # the last look while waiting
+            t.held = []
+        return out
+
+    b._not_closing = read
+    out = b.close_all()
+    assert out["submitted"] == [] and out["unprotected"] == ["AAA"]
+    assert "AAA is not fully covered by a stop-loss" in out["failed"]["AAA"]
+
+
+def test_close_all_reports_every_warning_when_a_later_check_fails(b):
+    """Two failures are proven sold, but the second proof can't be read. The first must
+    not leave a warning behind without its failure: the engine looks each one up."""
+    t = b.trading
+    t.held = [position("AAA"), position("BBB")]
+    t.bulk, t.close_results = [bulk("AAA", 500), bulk("BBB", 500)], [api_error(403)]
+    t.submit_results = [api_error(500)] * 20
+    sold = [filled_sale(), NS(**{**vars(filled_sale()), "id": "sold-b", "symbol": "BBB"})]
+    after_the_last_order_wait(b, lambda: setattr(t, "held", []) or setattr(t, "open", sold))
+    history, calls = b._history, []
+
+    def flaky(*args):
+        calls.append(1)
+        if len(calls) > 1:
+            raise requests.ReadTimeout("down")
+        return history(*args)
+
+    b._history = flaky
+    out = b.close_all()
+    assert out["unconfirmed"] == "down" and out["unprotected"]
+    assert all(sym in out["failed"] for sym in out["unprotected"])
+
+
+def failing_first(read):
+    calls = []
+
+    def later():
+        calls.append(1)
+        if len(calls) == 1:
+            raise requests.ReadTimeout("down")
+        return read()
+
+    return later
+
+
+def test_close_all_keeps_what_the_position_list_showed_before_it_stopped_answering(b):
+    t = b.trading
+    t.bulk = [bulk("AAA", 200)]
+    sales_that_fill_at_once(t, rejected=True)
+    after_the_last_order_wait(b, lambda: setattr(b, "_not_closing", failing_after_one(b._not_closing)))
+    out = b.close_all()
+    assert out["submitted"] == [] and out["failed"] == {"AAA": "The position is still open"}
+    assert out["unconfirmed"] == "down"
+
+
+def failing_after_one(read):
+    calls = []
+
+    def once():
+        calls.append(1)
+        if len(calls) > 1:
+            raise requests.ReadTimeout("down")
+        return read()
+
+    return once
+
+
+def test_close_all_drops_the_warning_once_the_stop_loss_is_back(b):
+    t = b.trading
+    t.bulk, t.close_results, t.submit_results = [bulk("AAA", 500)], [api_error(403)], [api_error(500)] * 10
+    after_the_last_order_wait(b, lambda: t.open.extend(BRACKET))
+    out = b.close_all()
+    assert out["unprotected"] == [] and "AAA" in out["failed"]
+
+
+@pytest.mark.parametrize("held", ["10", "1.5"])
+def test_close_all_says_when_what_was_put_back_has_no_stop_loss(b, held):
+    b.trading.held = [position(qty=held)]
+    b.trading.open = [order(id="tp", type="limit", limit_price="12", qty="10")]
+    b.trading.bulk, b.trading.close_results = [bulk("AAA", 500)], [api_error(403)]
+    out = b.close_all()
+    assert out["unprotected"] == ["AAA"]
+    assert "was put back." in out["failed"]["AAA"]
+    assert "AAA is not fully covered by a stop-loss" in out["failed"]["AAA"]
+
+
+def test_close_all_does_not_warn_about_an_unsold_position_that_kept_its_stop_loss(b):
+    b.trading.bulk = [bulk("AAA", 200)]
+    b.trading.cancel_orders = lambda: None  # the bracket stays
+    b.trading.close_all_positions = lambda cancel_orders: b.trading.liquidate("AAA") and b.trading.bulk
+    sales_that_fill_at_once(b.trading, rejected=True)
+    out = b.close_all()
+    assert out["unprotected"] == [] and "AAA" in out["failed"]
 
 
 def test_close_all_closes_a_short(b):

@@ -225,7 +225,9 @@ class Engine:
             result = b.close_all()
             bad = {s: result["failed"][s] for s in result["unprotected"]}
             self._set_unprotected({**self.state["unprotected"], **bad})
-            for symbol in result["submitted"]:
+            # What could not be closed is followed too: the next checks drop it once it is
+            # sold or covered by a stop, and warn if it stays neither.
+            for symbol in [*result["submitted"], *result["failed"]]:
                 self._track_close(symbol)
             if not result["unconfirmed"]:
                 self._untrack_close(EVERYTHING)
@@ -309,8 +311,8 @@ class Engine:
         self.ensure_account()  # the warnings may belong to another one
         with self._trade_lock:
             held = {p["symbol"] for p in b.positions()}
-            # Shares we know were bought count as held before the position list shows them.
-            held |= {i["symbol"] for i in self._intents().values() if i.get("partial")}
+            # A buy we still follow may have shares that the position list doesn't show yet.
+            held |= {i["symbol"] for i in self._intents().values()}
             safe = b.stop_protected()
             self._set_unprotected({s: m for s, m in self.state["unprotected"].items() if s in held and s not in safe})
 

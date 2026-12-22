@@ -373,7 +373,6 @@ class Broker:
         failed: dict[str, str] = {}
         unprotected: list[str] = []
         unconfirmed: Optional[str] = None
-        started = datetime.now(timezone.utc) - READ_MARGIN  # Alpaca's clock may differ from ours
         before: list[dict] = []
         try:
             before = self._open_orders_with_legs()
@@ -391,6 +390,10 @@ class Broker:
                     submitted.add(r.symbol)
         except Exception:  # noqa: BLE001
             pass  # fall through to closing one by one
+        # Alpaca's time, as its order times are, read once the sales are sent. Buys from a
+        # minute before count too: the position list may not show their shares yet.
+        began = self._now()
+        started = began - READ_MARGIN if began else None
 
         def settled(read: Callable[[], list[dict]]) -> list[dict]:
             """What `read` still finds once cancellations and fills have had time to come
@@ -457,21 +460,26 @@ class Broker:
                     if self._remaining([o for o in orders if o["symbol"] == p["symbol"] and self._closes(o, p)])
                     < abs(p["qty"] or 0)
                 }
-                listed = {p["symbol"] for p in held}  # and being sold, as it is not busy
+                proven: set[str] = set()
                 for sym in tried - left - busy:
-                    # Not listed proves nothing: the list may lag behind, also for shares that
-                    # just arrived. Only sales of all the shares, and of any bought since, do.
-                    if sym in listed or (
-                        read_at and self._sold_since(seen[sym], read_at, started) >= abs(seen[sym]["qty"] or 0)
-                    ):
-                        del failed[sym]
-                        submitted.add(sym)
+                    # What the list shows proves little: it may lag behind, also for shares that
+                    # just arrived. Only sales, or orders selling the rest, of all the shares and
+                    # of any bought since, do. Without Alpaca's time, nothing can be timed.
+                    p = seen[sym]
+                    selling = self._remaining([o for o in orders if o["symbol"] == sym and self._closes(o, p)])
+                    if started and read_at and selling + self._sold_since(p, read_at, started) >= abs(p["qty"] or 0):
+                        proven.add(sym)
                     else:
                         unproven.add(sym)
+                for sym in proven:  # only once all are decided, as a read above may fail
+                    del failed[sym]
+                    submitted.add(sym)
                 unprotected = [sym for sym in unprotected if sym in failed]
             if failed:
-                # Unlisted shares can't be looked at, so a warning about them stays.
-                unprotected = sorted((self.exposed() & set(failed)) | (unproven & set(unprotected)))
+                # Only a look at the shares lifts a warning. Unlisted ones can't be looked at.
+                exposed, listed = self._exposure()
+                kept = {sym for sym in unprotected if sym not in listed} | (unproven & set(unprotected))
+                unprotected = sorted((exposed | kept) & set(failed))
             for sym in unprotected:
                 # The orders cancelled above took its stop-loss with them, or what was put
                 # back covers only a part. The red warning shows just this text, so name it.
@@ -484,7 +492,7 @@ class Broker:
         return {
             "submitted": sorted(submitted - set(failed)),
             "failed": failed,
-            "unprotected": unprotected,
+            "unprotected": [sym for sym in unprotected if sym in failed],  # each is looked up there
             "unconfirmed": unconfirmed,
         }
 
@@ -639,14 +647,18 @@ class Broker:
 
     def exposed(self) -> set[str]:
         """Held symbols with shares that are neither being sold nor covered by a stop."""
+        return self._exposure()[0]
+
+    def _exposure(self) -> tuple[set[str], set[str]]:
+        """Exposed symbols, and all the symbols that were looked at."""
         orders = self._open_orders_with_legs()
-        out = set()
-        for p in self.positions():
+        out, held = set(), self.positions()
+        for p in held:
             own = [o for o in orders if o["symbol"] == p["symbol"]]
             selling = self._remaining([o for o in own if self._closes(o, p)])
             if selling + self._covered(own, need_stop=True) < abs(p["qty"] or 0):
                 out.add(p["symbol"])
-        return out
+        return out, {p["symbol"] for p in held}
 
     def unclosed(self) -> set[str]:
         """Held symbols without a working order that closes all of their shares."""

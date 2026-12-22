@@ -353,7 +353,7 @@ def test_close_all_warns_about_a_sale_that_did_not_happen(b):
 def test_close_all_names_an_unsold_position_when_its_protection_cannot_be_checked(b):
     b.trading.bulk = [bulk("AAA", 200)]
     sales_that_fill_at_once(b.trading, rejected=True)
-    b.exposed = lambda: (_ for _ in ()).throw(requests.ReadTimeout("down"))
+    b._exposure = lambda: (_ for _ in ()).throw(requests.ReadTimeout("down"))
     out = b.close_all()
     assert out["submitted"] == [] and out["failed"] == {"AAA": "The position is still open"}
     assert out["unconfirmed"] == "down"
@@ -420,19 +420,21 @@ def test_close_all_looks_again_after_waiting_for_positions(b, late_buy):
     out = b.close_all()
     if late_buy:
         assert out["submitted"] == [] and "AAA" in out["failed"]
-        assert out["unprotected"] == (["AAA"] if late_buy == "filled" else [])
+        assert out["unprotected"] == ["AAA"]  # its shares may not be listed yet
     else:
         assert out == {"submitted": ["AAA"], **CLEAN}
 
 
-def late_buy(qty="5"):
-    at = datetime.now(timezone.utc)
+def late_buy(qty="5", minutes_ago=0):
+    at = datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
     return order(id="late", side="buy", type="market", status="filled", filled_qty=qty,
                  submitted_at=at, filled_at=at)
 
 
 @pytest.mark.parametrize(
-    "sale", [None, "too small", "too early", "late buy", "before the read", "partly before the read", "no clock"]
+    "sale",
+    [None, "too small", "too early", "late buy", "before the read", "partly before the read", "no clock",
+     "no clock at first", "clocks apart"],
 )
 def test_close_all_keeps_the_warning_for_shares_that_vanish_unsold(b, sale):
     """The position list may lag behind, also for shares that just arrived: not seeing a
@@ -451,14 +453,21 @@ def test_close_all_keeps_the_warning_for_shares_that_vanish_unsold(b, sale):
                                          submitted_at=datetime.now(timezone.utc) - timedelta(seconds=30),
                                          canceled_at=datetime.now(timezone.utc))],
         "no clock": [filled_sale("10")],
+        "no clock at first": [filled_sale("10")],  # when the sales were sent
+        # Alpaca's clock is 5 minutes behind ours: the late buy is recent on its clock
+        "clocks apart": [filled_sale("10", minutes_ago=4.99), late_buy("5", minutes_ago=5)],
     }[sale]
     if sale in ("before the read", "partly before the read"):
         t.held = [position(qty="5")]
     if sale == "no clock":
         t.get_clock = lambda: (_ for _ in ()).throw(requests.ReadTimeout("down"))
+    if sale == "no clock at first":
+        t.get_clock = failing_first(t.get_clock)
+    if sale == "clocks apart":
+        t.get_clock = lambda: NS(timestamp=datetime.now(timezone.utc) - timedelta(minutes=5))
     after_the_last_order_wait(b, lambda: setattr(t, "held", []) or setattr(t, "open", found))
     out = b.close_all()
-    assert out["submitted"] == [] and out["unprotected"] == ["AAA"]
+    assert out["submitted"] == [] and out["unprotected"] == ["AAA"] and out["unconfirmed"] is None
     assert "AAA is not fully covered by a stop-loss" in out["failed"]["AAA"]
 
 
@@ -490,6 +499,77 @@ def test_close_all_drops_a_failure_once_the_late_shares_are_sold_too(b):
     found = [late_buy("5"), filled_sale("15")]
     after_the_last_order_wait(b, lambda: setattr(t, "held", []) or setattr(t, "open", found))
     assert b.close_all() == {"submitted": ["AAA"], **CLEAN}
+
+
+@pytest.mark.parametrize("late", [None, "5"])
+def test_close_all_counts_late_shares_against_a_sale_of_what_is_listed(b, late):
+    """The position is still listed and an order sells all of what the list shows, but
+    shares that a late buy added may not be listed yet."""
+    t = b.trading
+    t.bulk, t.close_results, t.submit_results = [bulk("AAA", 500)], [api_error(403)], [api_error(500)] * 10
+    found = [order(id="s1", type="market", qty="10")] + ([late_buy(late)] if late else [])
+    after_the_last_order_wait(b, lambda: setattr(t, "open", found))
+    out = b.close_all()
+    if late:
+        assert out["submitted"] == [] and out["unprotected"] == ["AAA"]
+        assert "AAA is not fully covered by a stop-loss" in out["failed"]["AAA"]
+    else:
+        assert out == {"submitted": ["AAA"], **CLEAN}
+
+
+def test_close_all_keeps_the_warning_when_the_position_is_gone_from_the_last_look(b):
+    """Still listed while we wait, gone from the list when its stop-loss is looked at:
+    that proves neither a sale nor a stop-loss."""
+    t = b.trading
+    t.bulk, t.close_results, t.submit_results = [bulk("AAA", 500)], [api_error(403)], [api_error(500)] * 10
+    reads, not_closing = [], b._not_closing
+
+    def read():
+        reads.append(1)
+        out = not_closing()
+        if len(reads) == 1 + broker_mod.CLOSE_ATTEMPTS:  # the last look while waiting
+            t.held = []
+        return out
+
+    b._not_closing = read
+    out = b.close_all()
+    assert out["submitted"] == [] and out["unprotected"] == ["AAA"]
+    assert "AAA is not fully covered by a stop-loss" in out["failed"]["AAA"]
+
+
+def test_close_all_reports_every_warning_when_a_later_check_fails(b):
+    """Two failures are proven sold, but the second proof can't be read. The first must
+    not leave a warning behind without its failure: the engine looks each one up."""
+    t = b.trading
+    t.held = [position("AAA"), position("BBB")]
+    t.bulk, t.close_results = [bulk("AAA", 500), bulk("BBB", 500)], [api_error(403)]
+    t.submit_results = [api_error(500)] * 20
+    sold = [filled_sale(), NS(**{**vars(filled_sale()), "id": "sold-b", "symbol": "BBB"})]
+    after_the_last_order_wait(b, lambda: setattr(t, "held", []) or setattr(t, "open", sold))
+    history, calls = b._history, []
+
+    def flaky(*args):
+        calls.append(1)
+        if len(calls) > 1:
+            raise requests.ReadTimeout("down")
+        return history(*args)
+
+    b._history = flaky
+    out = b.close_all()
+    assert out["unconfirmed"] == "down" and out["unprotected"]
+    assert all(sym in out["failed"] for sym in out["unprotected"])
+
+
+def failing_first(read):
+    calls = []
+
+    def later():
+        calls.append(1)
+        if len(calls) == 1:
+            raise requests.ReadTimeout("down")
+        return read()
+
+    return later
 
 
 def test_close_all_keeps_what_the_position_list_showed_before_it_stopped_answering(b):

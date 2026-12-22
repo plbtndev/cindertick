@@ -501,14 +501,24 @@ def test_close_all_drops_a_failure_once_the_late_shares_are_sold_too(b):
     assert b.close_all() == {"submitted": ["AAA"], **CLEAN}
 
 
-@pytest.mark.parametrize("late", [None, "5"])
+@pytest.mark.parametrize("late", [None, "5", "filled meanwhile"])
 def test_close_all_counts_late_shares_against_a_sale_of_what_is_listed(b, late):
     """The position is still listed and an order sells all of what the list shows, but
-    shares that a late buy added may not be listed yet."""
+    shares that a late buy added may not be listed yet. The sale may also fill between
+    the look at open orders and the one at past orders: it counts once."""
     t = b.trading
     t.bulk, t.close_results, t.submit_results = [bulk("AAA", 500)], [api_error(403)], [api_error(500)] * 10
-    found = [order(id="s1", type="market", qty="10")] + ([late_buy(late)] if late else [])
+    sale = order(id="s1", type="market", qty="10", submitted_at=datetime.now(timezone.utc))
+    found = [sale] + ([late_buy("5")] if late else [])
     after_the_last_order_wait(b, lambda: setattr(t, "open", found))
+    if late == "filled meanwhile":
+        history = b._history
+
+        def filled_first(*args):
+            sale.status, sale.filled_qty, sale.filled_at = "filled", "10", datetime.now(timezone.utc)
+            return history(*args)
+
+        b._history = filled_first
     out = b.close_all()
     if late:
         assert out["submitted"] == [] and out["unprotected"] == ["AAA"]

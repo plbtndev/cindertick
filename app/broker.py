@@ -466,8 +466,11 @@ class Broker:
                     # just arrived. Only sales, or orders selling the rest, of all the shares and
                     # of any bought since, do. Without Alpaca's time, nothing can be timed.
                     p = seen[sym]
-                    selling = self._remaining([o for o in orders if o["symbol"] == sym and self._closes(o, p)])
-                    if started and read_at and selling + self._sold_since(p, read_at, started) >= abs(p["qty"] or 0):
+                    closing = [o for o in orders if o["symbol"] == sym and self._closes(o, p)]
+                    sold = None
+                    if started and read_at:
+                        sold = self._sold_since(p, read_at, started, {o["id"] for o in closing})
+                    if sold is not None and self._remaining(closing) + sold >= abs(p["qty"] or 0):
                         proven.add(sym)
                     else:
                         unproven.add(sym)
@@ -503,12 +506,13 @@ class Broker:
         except Exception:  # noqa: BLE001
             return None
 
-    def _sold_since(self, position: dict, sold_after: datetime, bought_after: datetime) -> float:
+    def _sold_since(self, position: dict, sold_after: datetime, bought_after: datetime, counted: set[str]) -> float:
         """Shares of this position sold (bought back, for a short) since it was read, minus
         any added since `bought_after`. Every doubt counts against a sale: only ended sales
         placed after `sold_after` count, as an order's filled shares have no times and some
         may have sold before. Buys count from earlier and with all their shares, even if
-        some came before. Too few only keeps a warning longer."""
+        some came before. Sales in `counted` are skipped: they were already counted as open,
+        and may have filled since. Too few only keeps a warning longer."""
         closing = "buy" if position["side"] == "short" else "sell"
         orders, _ = self._history(position["symbol"], "", bought_after - ORDER_LIFETIME)
         net = 0.0
@@ -516,6 +520,8 @@ class Broker:
             qty = o["filled_qty"] or 0
             ended = datetime.fromisoformat(o["ended_at"]) if o["ended_at"] and o["status"] in ENDED else None
             if o["side"] == closing:
+                if o["id"] in counted:
+                    continue
                 placed = datetime.fromisoformat(o["submitted_at"]) if o["submitted_at"] else None
                 net += qty if ended and placed and placed >= sold_after else 0
             elif ended is None or ended >= bought_after:
